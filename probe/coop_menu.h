@@ -16,7 +16,7 @@ enum class Operation {
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups
 };
-enum class SlotState { Empty, Creating, Active, Failed };
+enum class SlotState { Empty, Creating, Active, Removing, Failed };
 
 struct Command {
     Operation operation;
@@ -53,6 +53,7 @@ struct Device {
 struct Slot {
     SlotState state = SlotState::Empty;
     bool downed = false;
+    bool removalFailed = false;
     std::string assignment = "Automatic";
     std::string weapon = "Unarmed";
     std::string character = "Jason";
@@ -60,7 +61,7 @@ struct Slot {
     std::vector<WeaponChoice> weapons;
     std::vector<CharacterChoice> characters;
     bool operator==(const Slot& other) const {
-        return state == other.state && downed == other.downed &&
+        return state == other.state && downed == other.downed && removalFailed == other.removalFailed &&
             assignment == other.assignment && weapon == other.weapon &&
             character == other.character && devices == other.devices &&
             weapons == other.weapons && characters == other.characters;
@@ -132,13 +133,15 @@ public:
             const auto& slot = view.clones[index];
             const auto name = "Clone " + std::to_string(index + 1);
             auto& page = menu_->AddPage(name);
-            auto& devices = menu_->AddPage("Device");
-            const char* state = slot.state == SlotState::Active ? (slot.downed ? "Downed" : "Active") :
+            const char* state = slot.state == SlotState::Removing ? "Removing..." :
+                slot.removalFailed ? "Removal failed" :
+                slot.state == SlotState::Active ? (slot.downed ? "Downed" : "Active") :
                 slot.state == SlotState::Creating ? "Creating..." :
                 slot.state == SlotState::Failed ? "Creation failed" : "Not created";
-            const shvi::ui::Color stateColor = slot.state == SlotState::Active ? (slot.downed ? kTagDowned : kTagActive) :
-                slot.state == SlotState::Creating ? kTagCreating :
-                slot.state == SlotState::Failed ? kTagFailed : kTagMuted;
+            const shvi::ui::Color stateColor =
+                slot.state == SlotState::Creating || slot.state == SlotState::Removing ? kTagCreating :
+                slot.state == SlotState::Failed || slot.removalFailed ? kTagFailed :
+                slot.state == SlotState::Active ? (slot.downed ? kTagDowned : kTagActive) : kTagMuted;
             root.Submenu(name, page).Tag(state, stateColor);
             switch (slot.state) {
                 case SlotState::Empty:
@@ -153,7 +156,7 @@ public:
                         Button(page, "Revive", {Operation::Revive, index})
                             .Hint("Revive this clone next to the protagonist keeping its exact appearance");
                     }
-                    Button(page, "Remove", {Operation::Remove, index});
+                    Button(page, slot.removalFailed ? "Retry removal" : "Remove", {Operation::Remove, index});
                     auto& weaponPage = menu_->AddPage("Weapon");
                     page.Submenu("Weapon", weaponPage).Tag(slot.weapon, kStatus);
                     Button(weaponPage, "Copy protagonist weapons", {Operation::CopyWeaponsToClone, index})
@@ -192,7 +195,11 @@ public:
                 case SlotState::Creating:
                     page.Section("Creating...");
                     break;
+                case SlotState::Removing:
+                    page.Section("Removing...");
+                    continue;
             }
+            auto& devices = menu_->AddPage("Device");
             page.Submenu("Device", devices).Tag(slot.assignment, kStatus);
             for (const auto& device : slot.devices) {
                 if (device.available) Button(devices, device.name, {Operation::Assign, index, device.id});
@@ -248,7 +255,8 @@ public:
             Button(testing, "Control Protagonist", {Operation::SetTestingTarget, 0})
                 .Tag(view.testingTargetIndex == 0 ? "Active" : "", view.testingTargetIndex == 0 ? kTagActive : kTagMuted);
             for (std::size_t idx = 0; idx < view.clones.size(); ++idx) {
-                if (view.clones[idx].state != SlotState::Active) continue;
+                if (view.clones[idx].state != SlotState::Active &&
+                    view.clones[idx].state != SlotState::Removing) continue;
                 Button(testing, "Control Clone " + std::to_string(idx + 1), {Operation::SetTestingTarget, idx + 1})
                     .Tag(view.testingTargetIndex == idx + 1 ? "Active" : "", view.testingTargetIndex == idx + 1 ? kTagActive : kTagMuted);
             }

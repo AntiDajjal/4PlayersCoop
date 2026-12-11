@@ -12,7 +12,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
  #include "core/game_profile.h"
  #include "core/log.h"
  #include "core/pattern.h"
-@@ -1035,6 +1039,7 @@
+@@ -1035,6 +1039,7 @@ std::uint64_t NowUs() {
  // thread if the menu was opened on another worker. Keep regular menu ticks alive.
  constexpr std::uint32_t kMainStory = 0x5B5EEFFEu;
  std::atomic<bool> g_wantStoryTick{false};
@@ -20,16 +20,45 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
  
  bool IsMainStoryTick() {
      __try {
-@@ -1043,6 +1048,8 @@
-         return root && gta6::script::ProgramView(root).NameHash() == kMainStory;
+@@ -1044,6 +1049,37 @@ bool IsMainStoryTick() {
      } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
  }
-+
-+#include "coop_camera_bridge.inl"
  
++#include "coop_camera_bridge.inl"
++
++std::atomic<std::uint64_t> g_wantPedRemovalUntilUs{0};
++
++bool HasCoopPedRemovalContext() {
++    if (!t_tickThread || !g_heaps.imageBase) return false;
++    __try {
++        // Build 1794606036: DELETE_PED compares this script mission owner;
++        // SET_ENTITY_AS_MISSION_ENTITY dereferences it during a transfer.
++        return reinterpret_cast<const void* (*)()>(g_heaps.imageBase + 0x0A54D90)() != nullptr;
++    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
++}
++
++std::int32_t RequestCoopPedRemovalContext() {
++    if (HasCoopPedRemovalContext()) {
++        g_wantPedRemovalUntilUs.store(0, std::memory_order_relaxed);
++        return 1;
++    }
++    g_wantPedRemovalUntilUs.store(NowUs() + 500000, std::memory_order_relaxed);
++    return 0;
++}
++
++bool IsCoopPedRemovalTick(std::uint64_t nowUs) {
++    // TickAfterScriptCall serializes this check across script workers.
++    static std::uint64_t nextTickUs = 0;
++    if (nowUs >= g_wantPedRemovalUntilUs.load(std::memory_order_relaxed) ||
++        nowUs < nextTickUs || !HasCoopPedRemovalContext()) return false;
++    nextTickUs = nowUs + 15000;
++    return true;
++}
++
  bool IsStoryObject(std::uintptr_t object, std::uint32_t program, std::uint32_t typeIndex) {
      if (!object) return false;
-@@ -1090,9 +1097,12 @@
+     const auto type = *reinterpret_cast<const std::uintptr_t*>(object);
+@@ -1090,9 +1126,12 @@ void TickAfterScriptCall() {
      static std::atomic_flag busy = ATOMIC_FLAG_INIT;
      if (busy.test_and_set(std::memory_order_acquire)) return;
      struct Release { ~Release() { busy.clear(std::memory_order_release); } } release;
@@ -41,11 +70,11 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
 +                           ((g_wantStoryTick.load(std::memory_order_relaxed) &&
 +                             g_wantStoryTick.exchange(false, std::memory_order_relaxed)) ||
 +                            nowUs < g_wantStoryUntilUs.load(std::memory_order_relaxed));
-+    if (!g_vi.gate.Allow(GetCurrentThreadId(), nowUs) && !storyTick) return;
++    if (!g_vi.gate.Allow(GetCurrentThreadId(), nowUs) && !storyTick && !IsCoopPedRemovalTick(nowUs)) return;
      std::uint64_t n = ticks.fetch_add(1, std::memory_order_relaxed);
      if (n == 0) SHVI_LOG("gta6: first tick (after script_call, thread %lu)", GetCurrentThreadId());
      // T1.4 runtime check: script_call rate per tick (async continuations resume through it).
-@@ -1269,6 +1279,7 @@
+@@ -1269,6 +1308,7 @@ public:
          return true;
      }
      void RemoveTick() override {
@@ -53,7 +82,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
          if (g_link.target) MH_DisableHook(g_link.target);
          if (g_call.target) MH_DisableHook(g_call.target);
          g_vi.tick = nullptr;
-@@ -1341,6 +1352,9 @@
+@@ -1341,6 +1381,9 @@ public:
          if (logged.fetch_add(1) < 16)
              SHVI_LOG("gta6: script_function_call program 0x%08X (%p) offset 0x%X argc %u retc %u on thread %p", program,
                       reinterpret_cast<void*>(prog), offset, argc, retc, t_tickThread);
@@ -63,11 +92,13 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
          int heap = -2;
          if (g_heaps.imageBase) {
              HeapProbe hp{};
-@@ -1488,6 +1502,7 @@
+@@ -1488,6 +1531,9 @@ private:
          };
          NativeBindReport rep = BindNativeTable(t, build_, exe.image.begin, exe.image.size, readId, engine_);
          if (build_ == 1794606036u && g_call.original) {
 +            coop_camera::Bind(engine_, exe.image.begin, exe.image.size);
++            engine_.Bind<std::int32_t()>(EngineHash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT"),
++                                         &RequestCoopPedRemovalContext);
              engine_.Bind<std::uint64_t()>(EngineHash("VI_GET_JASON_VEHICLE_SERVICE"), &JasonVehicleService);
              engine_.Bind<std::uint32_t(std::uintptr_t)>(EngineHash("VI_GET_JASON_VEHICLE_ITEM_SERIAL"), &JasonVehicleItemSerial);
          }

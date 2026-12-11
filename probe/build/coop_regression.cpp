@@ -10,6 +10,27 @@ std::uint64_t occupants[4];
 int passengers = 3;
 int unavailableSeat = -2;
 
+struct RemovalMock {
+    Ref actor{31, 41};
+    Ref protagonist{31, 99};
+    Ref persistent{61, 71};
+    Ref persistentActor{};
+    bool exists = true;
+    bool hasContextNative = true;
+    bool validContext = true;
+    bool alreadyOwned = false;
+    bool claimed = false;
+    bool refusesRemoval = false;
+    int deleteCalls = 0;
+    int despawnCalls = 0;
+};
+RemovalMock* removalMock = nullptr;
+
+int native_exists(std::uint64_t name) {
+    return removalMock && removalMock->hasContextNative &&
+        name == shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT");
+}
+
 std::vector<Ref> skinCandidates;
 
 int list_mock_peds(std::uint32_t kind, Ref* out, int max) {
@@ -29,8 +50,35 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
-    if (hash == shvi_engine_hash("DOES_ENTITY_EXIST")) result[0] = args.at(0) != 0;
-    else if (hash == shvi_engine_hash("GET_ENTITY_COORDS")) {
+    if (hash == shvi_engine_hash("DOES_ENTITY_EXIST")) {
+        const Ref ref{args.at(0), args.at(1)};
+        result[0] = valid(ref) && (!removalMock || !same(ref, removalMock->actor) || removalMock->exists);
+    } else if (removalMock && hash == shvi_engine_hash("PLAYER_PED_ID")) {
+        result[0] = removalMock->protagonist.lo;
+        result[1] = removalMock->protagonist.hi;
+    } else if (removalMock && hash == shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT")) {
+        result[0] = removalMock->validContext;
+    } else if (removalMock && hash == shvi_engine_hash("SET_ENTITY_AS_MISSION_ENTITY")) {
+        if (!removalMock->validContext || !same({args.at(0), args.at(1)}, removalMock->actor) ||
+            !args.at(2) || !args.at(3)) std::abort();
+        removalMock->claimed = true;
+    } else if (removalMock && hash == shvi_engine_hash("DELETE_PED")) {
+        auto* ref = reinterpret_cast<Ref*>(args.at(0));
+        if (!same(*ref, removalMock->actor)) std::abort();
+        ++removalMock->deleteCalls;
+        if ((removalMock->alreadyOwned || removalMock->claimed) && !removalMock->refusesRemoval) {
+            removalMock->exists = false;
+        }
+        *ref = {};
+    } else if (removalMock && hash == shvi_engine_hash("_GET_PERSCHAR_PED_INDEX")) {
+        if (!same({args.at(0), args.at(1)}, removalMock->persistent)) std::abort();
+        result[0] = removalMock->persistentActor.lo;
+        result[1] = removalMock->persistentActor.hi;
+    } else if (removalMock && hash == shvi_engine_hash("_FORCE_DESPAWN_PERSCHAR")) {
+        if (!same({args.at(0), args.at(1)}, removalMock->persistent)) std::abort();
+        ++removalMock->despawnCalls;
+        if (!removalMock->refusesRemoval) removalMock->exists = false;
+    } else if (hash == shvi_engine_hash("GET_ENTITY_COORDS")) {
         const Vec3 position{static_cast<float>(args.at(1)), 0, 0};
         std::memcpy(result, &position, sizeof(position));
     }
@@ -51,10 +99,100 @@ void expect(bool condition, const char* failure) {
     std::fprintf(stderr, "%s\n", failure);
     std::exit(1);
 }
+
+void test_protagonist_input() {
+    using coop_input::Route;
+    expect(protagonist_route(InputDevice::Pad0, true, true, false) == Route::Legacy,
+           "Solo automatic play must leave keyboard and controller routing to the host.");
+    for (const int key : std::array<int, 4>{shvi::ui::vk::Return, kVkEscape, shvi::ui::vk::Left, kVkW}) {
+        expect(keyboard_gameplay_active([key](int vk) { return vk == key; }),
+               "Game menu and movement keys must be able to take over from an idle controller.");
+    }
+    expect(!keyboard_gameplay_active([](int vk) { return vk == kVkCtrl || vk == kVkW; }),
+           "Co-op shortcuts must not switch the protagonist to the keyboard.");
+    const auto controller = protagonist_route(InputDevice::Pad1, false, true, false);
+    expect(controller != Route::Keyboard && controller != Route::Muted && controller != Route::Legacy,
+           "Explicit controller selection must still route to the selected controller.");
+    expect(protagonist_route(InputDevice::Pad1, false, true, true) == Route::Keyboard,
+           "An unused keyboard must be available even with a controller assigned to the protagonist.");
+    expect(protagonist_route(InputDevice::Pad1, false, false, true) == controller &&
+           protagonist_route(InputDevice::Keyboard, false, false, true) == Route::Muted,
+           "An active clone's keyboard must never also feed the protagonist.");
+    expect(protagonist_route(InputDevice::Pad1, false, true, true) == Route::Keyboard,
+           "The protagonist must regain keyboard input when the keyboard clone is gone.");
+}
+
+void test_clone_removal() {
+    RemovalMock engine;
+    removalMock = &engine;
+    CloneSlot clone{};
+    clone.actor = engine.actor;
+    engine.validContext = false;
+    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.exists &&
+           engine.deleteCalls == 0 && !engine.claimed,
+           "A tick without a script mission context must defer removal before calling the engine.");
+    engine.hasContextNative = false;
+    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.exists &&
+           engine.deleteCalls == 1 && !engine.claimed,
+           "A core without the context check must never attempt mission ownership transfer.");
+    engine.hasContextNative = true;
+    engine.validContext = true;
+    engine.alreadyOwned = true;
+    expect(try_remove_clone(clone, engine.protagonist, true, true) &&
+           !engine.exists && engine.deleteCalls == 2 && !engine.claimed,
+           "The original owning context should delete the ped without a transfer.");
+    engine.exists = true;
+    engine.alreadyOwned = false;
+    expect(!try_remove_clone(clone, engine.protagonist, false, true) && engine.exists,
+           "The simulated engine must refuse to delete an unclaimed ped.");
+    engine.refusesRemoval = true;
+    expect(!try_remove_clone(clone, engine.protagonist, true, true) && same(clone.actor, engine.actor),
+           "A rejected deletion must preserve the full actor reference for the next attempt.");
+    engine.refusesRemoval = false;
+    expect(try_remove_clone(clone, engine.protagonist, true, true) && !engine.exists,
+           "Claim the ped before deletion and confirm it disappeared.");
+    const int previousDeletes = engine.deleteCalls;
+    expect(try_remove_clone(clone, engine.protagonist, true, true) && engine.deleteCalls == previousDeletes,
+           "An already-gone clone must complete without another deletion.");
+
+    // Exercise the removal path with movement, vehicle, combat and downed state.
+    for (bool CloneSlot::*state : {&CloneSlot::wasMoving, &CloneSlot::wasInVeh,
+                                  &CloneSlot::wasAiming, &CloneSlot::isDowned, &CloneSlot::usesNpcAppearance}) {
+        ++engine.actor.hi;
+        clone = {};
+        clone.actor = engine.actor;
+        clone.*state = true;
+        engine.exists = true;
+        engine.claimed = false;
+        expect(try_remove_clone(clone, engine.protagonist, true, true) && !engine.exists,
+               "A newly spawned clone in any tracked state must still be deleted.");
+    }
+
+    engine.exists = true;
+    const int deleteCalls = engine.deleteCalls;
+    clone.actor = engine.protagonist;
+    expect(!try_remove_clone(clone, engine.actor, true, true) && engine.deleteCalls == deleteCalls,
+           "A stale clone slot must never delete the current protagonist.");
+    clone.actor = engine.actor;
+    clone.persChar = engine.persistent;
+    engine.persistentActor = engine.protagonist;
+    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.despawnCalls == 0,
+           "A persistent character that now refers to another actor must be left alone.");
+    engine.persistentActor = engine.actor;
+    engine.refusesRemoval = true;
+    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.despawnCalls == 1,
+           "Sending a persistent despawn request must not count as completed while the actor exists.");
+    engine.refusesRemoval = false;
+    expect(try_remove_clone(clone, engine.protagonist, true, true) && !engine.exists &&
+           engine.despawnCalls == 2 && engine.deleteCalls == deleteCalls,
+           "A persistent actor must be removed through its own despawn native.");
+    removalMock = nullptr;
+}
 }
 
 int main() {
     expect(test_input_page(), "The plugin must use a supported, coherent host input page and update its route.");
+    test_protagonist_input();
     const auto pad = host_gamepad({0x0000800100ff1020, 0x7fff0000});
     expect(pad.wButtons == (kXInputLeftThumb | kXInputY) &&
         pad.bLeftTrigger == 255 && pad.sThumbLX == -32767 && pad.sThumbRY == 32767,
@@ -72,8 +210,10 @@ int main() {
     api.native_init = native_init;
     api.native_push64 = native_push;
     api.native_call = native_call;
+    api.native_exists = native_exists;
     api.world_get_all = list_mock_peds;
     shvi::api() = &api;
+    test_clone_removal();
     skinCandidates.resize(257, Ref{11, 30});
     skinCandidates.push_back({11, 1});
     skinCandidates.push_back({11, 3});
@@ -166,6 +306,40 @@ int main() {
     const auto assign = menu.Handle(Action::Select);
     expect(assign && assign->operation == coop_menu::Operation::Assign && assign->slot == 1,
            "Assignment must target the selected clone slot.");
+    menu.Handle(Action::Back);
+    menu.Handle(Action::Back);
+    view.clones[1].state = coop_menu::SlotState::Active;
+    menu.Update(view);
+    menu.Handle(Action::Select);
+    const auto remove = menu.Handle(Action::Select);
+    expect(remove && remove->operation == coop_menu::Operation::Remove && remove->slot == 1,
+           "Remove must target the same slot used for creation and assignment.");
+    const auto menu_shows = [&](std::string_view text) {
+        const auto layout = menu.Layout();
+        return std::any_of(layout.begin(), layout.end(), [&](const auto& item) { return item.text == text; });
+    };
+    view.clones[1].state = coop_menu::SlotState::Removing;
+    menu.Update(view);
+    expect(menu_shows("Removing...") && !menu_shows("Remove") && !menu_shows("Create"),
+           "A pending removal must show progress in the slot page without offering another remove.");
+    expect(!menu.Handle(Action::Select) && menu_shows("Removing..."),
+           "Pressing Select again during removal must leave the progress page in place.");
+    menu.Handle(Action::Back);
+    expect(menu_shows("Removing..."), "A pending removal must also be visible in the main menu.");
+    menu.Handle(Action::Select);
+    view.clones[1].state = coop_menu::SlotState::Active;
+    view.clones[1].removalFailed = true;
+    menu.Update(view);
+    expect(menu_shows("Retry removal"), "A timeout must offer a retry for the still-active slot.");
+    const auto retry = menu.Handle(Action::Select);
+    expect(retry && retry->operation == coop_menu::Operation::Remove && retry->slot == 1,
+           "Retry must remove the same slot.");
+    view.clones[1].state = coop_menu::SlotState::Empty;
+    view.clones[1].removalFailed = false;
+    menu.Update(view);
+    const auto recreate = menu.Handle(Action::Select);
+    expect(recreate && recreate->operation == coop_menu::Operation::Create && recreate->slot == 1,
+           "After removal the same menu page must offer creation again.");
     shvi::ui::DrawList reticleList;
     coop_menu::Menu::AppendReticle(reticleList, 0.5f, 0.5f, {80, 235, 255, 235}, "P1");
     expect(reticleList.size() == 5, "Reticle helper must emit 4 crosshair ticks and 1 label.");

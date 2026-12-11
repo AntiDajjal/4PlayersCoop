@@ -58,7 +58,7 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_NO_MODS = '1'
-$env:LARP_CONTROLS = 'pad'
+$env:LARP_CONTROLS = 'auto'
 if ($Demo) {
     $env:LARP_COOP_DEMO = '1'
     $env:LARP_COOP_DEMO_REDIRECT = '0'

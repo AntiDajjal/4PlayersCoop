@@ -101,6 +101,8 @@ constexpr float         kPassengerEntryRadius = 7.5f;
 constexpr int kVkLButton = 0x01;
 constexpr int kVkRButton = 0x02;
 constexpr int kVkTab     = 0x09;
+constexpr int kVkShift   = 0x10;
+constexpr int kVkEscape  = 0x1B;
 constexpr int kVkSpace   = 0x20;
 constexpr int kVkLShift  = 0xA0;
 constexpr int kVkLAlt    = 0xA4;
@@ -310,6 +312,9 @@ struct CloneSlot {
     std::uint64_t lastVehPosMs = 0;
     std::uint64_t deadSinceMs = 0;
     std::uint64_t reviveGraceUntilMs = 0;
+    std::uint64_t removalDeadlineMs = 0;
+    std::uint64_t nextRemovalAttemptMs = 0;
+    bool removalFailed = false;
     bool isDowned = false;
     std::uint64_t enteredVehAtMs = 0;
     std::uint64_t lastWalkTaskMs = 0;
@@ -839,6 +844,30 @@ bool delete_clone(Ref& actor) {
     return true;
 }
 
+bool try_remove_clone(const CloneSlot& clone, Ref player, bool canClaim, bool canDespawn) {
+    Ref actor = clone.actor;
+    if (!valid(actor) || !A::DOES_ENTITY_EXIST(actor)) return true;
+    if (same(actor, player) || same(actor, A::PLAYER_PED_ID())) return false;
+
+    if (valid(clone.persChar)) {
+        if (!canDespawn || !same(A::_GET_PERSCHAR_PED_INDEX(clone.persChar), actor)) return false;
+        A::_FORCE_DESPAWN_PERSCHAR(clone.persChar);
+        return !A::DOES_ENTITY_EXIST(actor);
+    }
+
+    const auto requestContext = shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT");
+    const bool canCheckContext = shvi::api()->native_exists(requestContext);
+    if (canCheckContext && !shvi::invoke<std::int32_t>(requestContext)) return false;
+
+    // Give the original owning script the first chance to delete the ped.
+    // A core without the context check can try DELETE_PED, which checks its
+    // caller internally, but cannot safely transfer mission ownership.
+    if (delete_clone(actor)) return true;
+    if (!canCheckContext || !canClaim) return false;
+    A::SET_ENTITY_AS_MISSION_ENTITY(actor, true, true);
+    return delete_clone(actor);
+}
+
 Ref find_nearest_vehicle(Vec3 pos, float maxDist) {
     std::vector<Ref> vehs(256);
     int n = shvi::world_get_all(SHVI_ENTITY_VEHICLE, vehs.data(), static_cast<int>(vehs.size()));
@@ -1316,12 +1345,25 @@ struct GamepadMenuPoller {
     }
 };
 
-bool keyboard_gameplay_active() {
-    if (key_down(kVkCtrl)) return false;
-    return key_down(kVkW) || key_down(kVkA) || key_down(kVkS) || key_down(kVkD) ||
-           key_down(kVkSpace) || key_down(kVkLShift) || key_down(kVkF) ||
-           key_down(kVkLButton) || key_down(kVkRButton) || key_down(kVkTab) ||
-           key_down('E') || key_down('R');
+template <typename IsDown>
+bool keyboard_gameplay_active(const IsDown& isDown) {
+    if (isDown(kVkCtrl)) return false;
+    using namespace shvi::ui::vk;
+    constexpr int keys[] = {
+        kVkW, kVkA, kVkS, kVkD, kVkSpace, kVkShift, kVkF, kVkLButton, kVkRButton, kVkTab,
+        'C', 'E', 'M', 'P', 'Q', 'R', 'V', Return, kVkEscape, Back, Up, Down, Left, Right,
+    };
+    return std::any_of(std::begin(keys), std::end(keys), isDown);
+}
+
+coop_input::Route protagonist_route(InputDevice primary, bool soloAutomatic, bool keyboardAvailable,
+                                    bool usingKeyboard) {
+    using coop_input::Route;
+    if (soloAutomatic) return Route::Legacy;
+    if (keyboardAvailable && (primary == InputDevice::Keyboard || usingKeyboard)) return Route::Keyboard;
+    const auto slot = std::find(kControllerSlots.begin(), kControllerSlots.end(), primary);
+    if (slot == kControllerSlots.end()) return Route::Muted;
+    return static_cast<Route>(static_cast<std::uint32_t>(Route::Controller1) + (slot - kControllerSlots.begin()));
 }
 
 bool pad_gameplay_active(InputDevice dev, const XInputState padStates[4], const bool padConnected[4]) {
@@ -2366,6 +2408,7 @@ void run(void*) {
     coop_input::Bridge inputBridge;
     coop_input::Snapshot hostInput;
     InputDevice protagonistDevice = InputDevice::None; // Automatic
+    InputDevice retainedProtagonistDevice = InputDevice::None;
     bool inputPreferencesLoaded = false;
     const MoveMode mode = hasWalkTask ? MoveMode::Anim : MoveMode::Direct;
     const auto find_pending_clone = [&](std::size_t slotId) {
@@ -2510,6 +2553,13 @@ void run(void*) {
         const auto resolve_protagonist = [&] {
             if (hostRouting) {
                 if (protagonistDevice != InputDevice::None) return protagonistDevice;
+                if (retainedProtagonistDevice != InputDevice::None) {
+                    if (!reserved_for_clone(retainedProtagonistDevice) &&
+                        is_device_available(retainedProtagonistDevice, padConnected, winmmPads)) {
+                        return retainedProtagonistDevice;
+                    }
+                    retainedProtagonistDevice = InputDevice::None;
+                }
                 for (const auto device : kControllerSlots) {
                     if (!reserved_for_clone(device) && is_device_available(device, padConnected, winmmPads)) return device;
                 }
@@ -2548,14 +2598,52 @@ void run(void*) {
             if (changed) update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
         }
 
+        const auto erase_clone = [&](std::vector<CloneSlot>::iterator selected, bool releaseDevice) {
+            const auto slot = selected->slotId;
+            if (g_demoTarget == slot + 1) set_demo_target(0);
+            if (releaseDevice && !slotPreferences[slot].autoAssignDevice) {
+                const auto freedDevice = slotPreferences[slot].device;
+                slotPreferences[slot] = {};
+                // Releasing an earlier controller must not reroute an active protagonist.
+                if (hostRouting && protagonistDevice == InputDevice::None &&
+                    primaryPad != InputDevice::None && freedDevice != primaryPad &&
+                    resolve_protagonist() == freedDevice) {
+                    retainedProtagonistDevice = primaryPad;
+                }
+                if (inputPreferencesLoaded && !save_input_preferences(protagonistDevice, slotPreferences)) {
+                    api->log("story_probe: could not save the freed clone device");
+                }
+            }
+            if (releaseDevice) api->log("story_probe: clone removal confirmed");
+            return clones.erase(selected);
+        };
+
+        constexpr std::uint64_t kRemovalRetryMs = 100;
+        constexpr std::uint64_t kRemovalTimeoutMs = 5000;
         bool pruned = false;
+        bool removalTimedOut = false;
         for (auto it = clones.begin(); it != clones.end();) {
-            if (is_owned_clone(it->actor, player)) {
-                ++it;
+            if (!is_owned_clone(it->actor, player)) {
+                const bool removed = (it->removalDeadlineMs || it->removalFailed) && !A::DOES_ENTITY_EXIST(it->actor);
+                it = erase_clone(it, removed);
+                pruned = true;
                 continue;
             }
-            it = clones.erase(it);
-            pruned = true;
+            if (it->removalDeadlineMs && tNow >= it->nextRemovalAttemptMs) {
+                if (try_remove_clone(*it, player, hasSetMission, hasDespawnPers)) {
+                    it = erase_clone(it, true);
+                    pruned = true;
+                    continue;
+                }
+                if (tNow >= it->removalDeadlineMs) {
+                    it->removalDeadlineMs = 0;
+                    it->removalFailed = true;
+                    removalTimedOut = true;
+                } else {
+                    it->nextRemovalAttemptMs = tNow + kRemovalRetryMs;
+                }
+            }
+            ++it;
         }
         if (g_demoTarget && (!has_main_device() ||
             find_active_clone(clones, g_demoTarget - 1) == clones.end())) {
@@ -2564,18 +2652,23 @@ void run(void*) {
         } else if (pruned) {
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
         }
+        if (removalTimedOut) {
+            api->log("story_probe: timed out waiting for a clone to be deleted");
+            set_status("The game could not remove that clone");
+        }
 
         const auto request_remove = [&](std::size_t slotId) {
             const auto selected = find_active_clone(clones, slotId);
-            if (selected == clones.end()) return false;
-            if (!release_actor(*selected, false)) {
-                set_status("The game could not remove that clone");
-                return false;
+            if (selected == clones.end() || selected->removalDeadlineMs) return;
+            selected->removalFailed = false;
+            if (!try_remove_clone(*selected, player, hasSetMission, hasDespawnPers)) {
+                selected->removalDeadlineMs = tNow + kRemovalTimeoutMs;
+                selected->nextRemovalAttemptMs = tNow + kRemovalRetryMs;
+                set_status("Removing clone...");
+                return;
             }
-            clones.erase(selected);
-            if (g_demoTarget == slotId + 1) set_demo_target(0);
+            erase_clone(selected, true);
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
-            return true;
         };
 
         const GamepadMenuEvents padMenuEv = padMenu.poll(padStates, padConnected, winmmPads, tNow, menu.IsOnTestingPage());
@@ -2678,10 +2771,15 @@ void run(void*) {
                 for (std::size_t slot = 0; slot < view.clones.size(); ++slot) {
                     auto& row = view.clones[slot];
                     const auto actor = find_active_clone(clones, slot);
-                    row.state = actor != clones.end() ? coop_menu::SlotState::Active :
-                        find_pending_clone(slot) != pendingSpawns.end() ? coop_menu::SlotState::Creating :
-                        spawnFailed[slot] ? coop_menu::SlotState::Failed : coop_menu::SlotState::Empty;
                     if (actor != clones.end()) {
+                        row.state = actor->removalDeadlineMs ? coop_menu::SlotState::Removing : coop_menu::SlotState::Active;
+                        row.removalFailed = actor->removalFailed;
+                    } else if (find_pending_clone(slot) != pendingSpawns.end()) {
+                        row.state = coop_menu::SlotState::Creating;
+                    } else if (spawnFailed[slot]) {
+                        row.state = coop_menu::SlotState::Failed;
+                    }
+                    if (row.state == coop_menu::SlotState::Active) {
                         row.downed = actor->isDowned;
                         row.weapon = weapon_display_name(clone_effective_weapon(*actor, hasGetCurWpn, hasHeldWpn));
                         row.weapons = build_clone_weapon_choices(*actor, player, hasHasWeapon, hasGetCurWpn, hasBestWpn, hasHeldWpn);
@@ -2777,6 +2875,7 @@ void run(void*) {
                             set_status("The device assignment could not be saved");
                         }
                         if (g_demoTarget) set_demo_target(0);
+                        retainedProtagonistDevice = InputDevice::None;
                         primaryPad = resolve_protagonist();
                         for (auto& actor : clones) {
                             if (actor.device != primaryPad) continue;
@@ -2875,15 +2974,19 @@ void run(void*) {
                         break;
                     case coop_menu::Operation::SetCloneCharacter: {
                         const auto actor = find_active_clone(clones, command->slot);
-                        if (actor == clones.end()) break;
+                        if (actor == clones.end() || actor->removalDeadlineMs) break;
                         if (command->hash == 0u) {
                             if (!valid(actor->persChar) && !actor->usesNpcAppearance) {
                                 set_status("Already using default Jason clone");
                                 break;
                             }
-                            request_remove(command->slot);
-                            request_create(command->slot);
-                            set_status("Resetting clone to Jason...");
+                            if (release_actor(*actor, false)) {
+                                erase_clone(actor, false);
+                                request_create(command->slot);
+                                set_status("Resetting clone to Jason...");
+                            } else {
+                                set_status("The game could not remove that clone");
+                            }
                             break;
                         }
                         if (!hasPersChar) {
@@ -3019,32 +3122,22 @@ void run(void*) {
             }
         }
         if (hostRouting) {
-            const bool anyCloneUsesKeyboard = std::any_of(clones.begin(), clones.end(), [](const CloneSlot& c) {
-                return c.device == InputDevice::Keyboard;
-            });
-            if (anyCloneUsesKeyboard || protagonistDevice != InputDevice::None) {
+            const bool keyboardAvailable = !device_in_use(clones, InputDevice::Keyboard);
+            const bool gameplayBlocked = menuBlocksGameplay || g_demoTarget;
+            if (!keyboardAvailable) {
                 autoProtUsesKeyboard = false;
-            } else if (!menuBlocksGameplay && !g_demoTarget && !appearanceRequest) {
+            } else if (!gameplayBlocked && !appearanceRequest && coop_input::GameHasFocus()) {
                 if (pad_gameplay_active(primaryPad, padStates, padConnected)) {
                     autoProtUsesKeyboard = false;
-                } else if (keyboard_gameplay_active()) {
+                } else if (keyboard_gameplay_active(key_down)) {
                     autoProtUsesKeyboard = true;
                 }
             }
 
-            auto route = coop_input::Route::Muted;
-            if (!menuBlocksGameplay && !g_demoTarget) {
-                if (primaryPad == InputDevice::Keyboard || autoProtUsesKeyboard) {
-                    route = coop_input::Route::Keyboard;
-                } else {
-                    const auto slot = std::find(kControllerSlots.begin(), kControllerSlots.end(), primaryPad);
-                    if (slot != kControllerSlots.end()) {
-                        route = static_cast<coop_input::Route>(
-                            static_cast<std::uint32_t>(coop_input::Route::Controller1) + (slot - kControllerSlots.begin()));
-                    }
-                }
-            }
-            inputBridge.SetRoute(route);
+            const bool soloAutomatic = clones.empty() && protagonistDevice == InputDevice::None &&
+                retainedProtagonistDevice == InputDevice::None;
+            inputBridge.SetRoute(gameplayBlocked ? coop_input::Route::Muted :
+                protagonist_route(primaryPad, soloAutomatic, keyboardAvailable, autoProtUsesKeyboard));
         }
 
         // Host-only device reassignment per clone (Ctrl+7 -> C1, Ctrl+8 -> C2, Ctrl+9 -> C3)
@@ -3153,6 +3246,10 @@ void run(void*) {
                 continue;
             }
             auto& clone = *selected;
+            if (clone.removalDeadlineMs) {
+                if (fromMenu) appearanceRequest.reset();
+                continue;
+            }
             if (hasInVeh && A::IS_PED_IN_ANY_VEHICLE(clone.actor, false, false, true)) {
                 appearance_feedback("The receiving clone must leave its vehicle");
                 if (fromMenu && confirmedAppearance->immediate) appearanceRequest.reset();
