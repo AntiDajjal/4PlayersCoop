@@ -7,6 +7,7 @@ std::uint64_t hash;
 std::vector<std::uint64_t> args;
 std::uint64_t result[2];
 std::uint64_t occupants[4];
+int cameraReleases = 0;
 int passengers = 3;
 int unavailableSeat = -2;
 
@@ -50,7 +51,9 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
-    if (hash == shvi_engine_hash("DOES_ENTITY_EXIST")) {
+    if (hash == kPublishCoopView && args.size() == 2 && args[0] == 0 && args[1] == 0) {
+        ++cameraReleases;
+    } else if (hash == shvi_engine_hash("DOES_ENTITY_EXIST")) {
         const Ref ref{args.at(0), args.at(1)};
         result[0] = valid(ref) && (!removalMock || !same(ref, removalMock->actor) || removalMock->exists);
     } else if (removalMock && hash == shvi_engine_hash("PLAYER_PED_ID")) {
@@ -207,6 +210,7 @@ int main() {
     expect(borrow[1].text == "Borrow appearance for Clone 2", "Confirmation must name the receiving clone.");
     shvi_api api{};
     api.size = sizeof(api);
+    api.log = [](const char*) {};
     api.native_init = native_init;
     api.native_push64 = native_push;
     api.native_call = native_call;
@@ -282,6 +286,52 @@ int main() {
     expect(camera.active && camera.hasPose && !camera.renderConfirmed && camera.timeWithoutViewport == 0,
            "A resumed camera must retry its viewport.");
     expect(std::fabs(camera.yawRad - 1.25f) < 0.001f, "A resumed camera must retain its orbit.");
+
+    CoopCamera sessionCamera{};
+    sessionCamera.update_clone_session(false, true);
+    expect(!sessionCamera.selected, "An unsupported camera must stay off when the first clone appears.");
+    sessionCamera.supported = true;
+    sessionCamera.update_clone_session(false, false);
+    expect(!sessionCamera.selected, "An empty session must leave the camera off.");
+    sessionCamera.update_clone_session(false, true);
+    expect(sessionCamera.selected, "The first active clone must select Dynamic Camera.");
+    sessionCamera.enable({Vec3{1, 2, 3}, Vec3{2, 3, 3}}, Vec3{1, -5, 7}, 56, false, {});
+    sessionCamera.renderConfirmed = true;
+    sessionCamera.nextAttemptMs = 3000;
+    sessionCamera.update_clone_session(true, true);
+    expect(sessionCamera.selected && sessionCamera.active && sessionCamera.hasPose &&
+           sessionCamera.renderConfirmed && sessionCamera.nextAttemptMs == 3000 && cameraReleases == 0,
+           "Adding or removing a clone within the session must preserve the active camera.");
+    sessionCamera.set_selected(false);
+    expect(!sessionCamera.selected && !sessionCamera.active && !sessionCamera.renderConfirmed &&
+           !sessionCamera.hasPose && cameraReleases == 1,
+           "Turning Dynamic Camera off manually must release the gameplay view.");
+    sessionCamera.update_clone_session(true, true);
+    expect(!sessionCamera.selected && cameraReleases == 1,
+           "Adding or removing a clone within the session must preserve a manual off selection.");
+    sessionCamera.set_selected(true);
+    expect(sessionCamera.selected && sessionCamera.nextAttemptMs == 0,
+           "Turning Dynamic Camera on manually must allow an immediate attempt.");
+    sessionCamera.set_selected(false);
+    sessionCamera.update_clone_session(true, false);
+    expect(!sessionCamera.selected && cameraReleases == 1,
+           "Removing the last clone while Dynamic Camera is off must keep the original view.");
+    sessionCamera.update_clone_session(false, true);
+    expect(sessionCamera.selected, "A new clone session must select the camera after a manual override.");
+    sessionCamera.enable({Vec3{1, 2, 3}, Vec3{2, 3, 3}}, Vec3{1, -5, 7}, 56, false, {});
+    sessionCamera.renderConfirmed = true;
+    sessionCamera.nextAttemptMs = 3000;
+    sessionCamera.update_clone_session(true, false);
+    expect(!sessionCamera.selected && !sessionCamera.active && !sessionCamera.renderConfirmed &&
+           !sessionCamera.hasPose && sessionCamera.nextAttemptMs == 0 && cameraReleases == 2,
+           "Removing the last clone must clear the selection and restore the original camera.");
+    sessionCamera.update_clone_session(false, true);
+    sessionCamera.hasPose = true;
+    sessionCamera.pausedForVehicle = true;
+    sessionCamera.update_clone_session(true, false);
+    expect(!sessionCamera.selected && !sessionCamera.hasPose && !sessionCamera.pausedForVehicle &&
+           cameraReleases == 2, "Ending a paused session must discard its saved camera pose.");
+
     expect(trainer::ParseHashEntry("0xA1B2C3D4E5F60718") == 0xA1B2C3D4E5F60718ull,
            "Skin models must retain the full 64-bit model key.");
     coop_menu::Menu menu;

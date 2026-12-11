@@ -610,8 +610,11 @@ constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
 // Shared camera for the story player and the clone.
 struct CoopCamera {
     bool supported = false;
+    bool selected = false;
     bool active = false;
     bool hasPose = false;
+    bool pausedForVehicle = false;
+    std::uint64_t nextAttemptMs = 0;
     float yawRad = 0.0f;
     float fov = 56.0f;
     float currentRadius = 6.3f;
@@ -671,6 +674,20 @@ struct CoopCamera {
         active = false;
         renderConfirmed = false;
         shvi::api()->log("story_probe: coop camera released to gameplay");
+    }
+
+    void set_selected(bool enabled) {
+        selected = enabled;
+        nextAttemptMs = 0;
+        if (!enabled) {
+            hasPose = false;
+            pausedForVehicle = false;
+            if (active) disable();
+        }
+    }
+
+    void update_clone_session(bool hadClones, bool hasClones) {
+        if (hadClones != hasClones) set_selected(hasClones && supported);
     }
 
     void update_group(const std::vector<Vec3>& positions) {
@@ -2428,10 +2445,6 @@ void run(void*) {
 
     std::uint64_t lastAiLockMs = 0;
     std::uint64_t lastTickMs = now_ms();
-    bool dynamicCameraSelected = false;
-    bool coopCamPausedForVeh = false;
-    std::uint64_t nextCameraAttemptMs = 0;
-
     bool prevJump[static_cast<int>(InputDevice::Count)]{};
     bool prevVehToggle[static_cast<int>(InputDevice::Count)]{};
     bool prevWeaponCycle[static_cast<int>(InputDevice::Count)]{};
@@ -2515,8 +2528,8 @@ void run(void*) {
             release_protected_drivers();
             primaryEnterWasDown = false;
             if (coopCam.active) coopCam.disable();
-            coopCamPausedForVeh = false;
-            nextCameraAttemptMs = 0;
+            coopCam.pausedForVehicle = false;
+            coopCam.nextAttemptMs = 0;
             continue;
         }
 
@@ -2615,7 +2628,9 @@ void run(void*) {
                 }
             }
             if (releaseDevice) api->log("story_probe: clone removal confirmed");
-            return clones.erase(selected);
+            const auto next = clones.erase(selected);
+            coopCam.update_clone_session(true, !clones.empty());
+            return next;
         };
 
         constexpr std::uint64_t kRemovalRetryMs = 100;
@@ -2721,8 +2736,8 @@ void run(void*) {
                     }
                 }
                 view.hasClones = !clones.empty();
-                view.cameraAvailable = coopCam.supported && (view.hasClones || dynamicCameraSelected);
-                view.cameraSelected = dynamicCameraSelected;
+                view.cameraAvailable = coopCam.supported && (view.hasClones || coopCam.selected);
+                view.cameraSelected = coopCam.selected;
                 view.borrowingEnabled = borrowingEnabled;
                 view.aimAvailable = hasAimedEntity;
                 view.clonePickupsEnabled = clonePickupsEnabled;
@@ -3330,10 +3345,8 @@ void run(void*) {
 
         if (g_reqToggleCam.exchange(false)) {
             api->log("story_probe: [Ctrl+6] camera toggle requested");
-            if (dynamicCameraSelected) {
-                dynamicCameraSelected = false;
-                coopCam.hasPose = false;
-                if (coopCam.active) coopCam.disable();
+            if (coopCam.selected) {
+                coopCam.set_selected(false);
                 update_hud_ready(clones, false, winmmPads);
             } else if (!coopCam.supported) {
                 api->log("story_probe: [Ctrl+6] gameplay viewport hook unavailable");
@@ -3342,8 +3355,7 @@ void run(void*) {
                 api->log("story_probe: [Ctrl+6] no clone is ready");
                 set_status("Create a clone before enabling dynamic camera");
             } else {
-                dynamicCameraSelected = true;
-                nextCameraAttemptMs = 0;
+                coopCam.set_selected(true);
             }
         }
 
@@ -3407,7 +3419,9 @@ void run(void*) {
                     }
                     if (hasStand) A::TASK_STAND_STILL(confirmed, -1);
                     arm_clone(slot, hasGiveWpnCol);
+                    const bool hadClones = !clones.empty();
                     clones.push_back(slot);
+                    coopCam.update_clone_session(hadClones, true);
                     char logBuf[128];
                     std::snprintf(logBuf, sizeof(logBuf), "story_probe: clone %zu READY (device=%s)",
                                   slot.slotId + 1, device_name(legacyDemo
@@ -3474,7 +3488,7 @@ void run(void*) {
                 // Snap dynamic camera cleanly to the new spawn location instead of panning across the map
                 coopCam.hasPose = false;
                 if (coopCam.active) coopCam.disable();
-                nextCameraAttemptMs = 0;
+                coopCam.nextAttemptMs = 0;
             }
             lastKnownPlayerPos = livePlayerPos;
             hasLastPlayerPos = true;
@@ -3516,9 +3530,6 @@ void run(void*) {
             release_protected_drivers();
             passengerEntry.redirect(false);
             passengerEntry.take_request();
-            if (coopCam.active) coopCam.disable();
-            coopCamPausedForVeh = false;
-            nextCameraAttemptMs = 0;
             continue;
         }
 
@@ -3704,25 +3715,25 @@ void run(void*) {
             }
         }
 
-        const bool pauseForVehicle = dynamicCameraSelected && allInSameVeh;
-        if (pauseForVehicle != coopCamPausedForVeh) {
-            coopCamPausedForVeh = pauseForVehicle;
+        const bool pauseForVehicle = coopCam.selected && allInSameVeh;
+        if (pauseForVehicle != coopCam.pausedForVehicle) {
+            coopCam.pausedForVehicle = pauseForVehicle;
             if (pauseForVehicle) {
                 set_status("Shared vehicle | Dynamic camera resumes when the team separates");
             } else {
-                nextCameraAttemptMs = 0;
+                coopCam.nextAttemptMs = 0;
             }
         }
 
         const bool gameplayView = hasGameplayView && A::IS_GAMEPLAY_CAM_RENDERING();
         const bool cinematicView = (hasCinematicView && A::IS_CINEMATIC_CAM_RENDERING()) ||
             (hasIdleCamera && A::IS_CINEMATIC_IDLE_CAM_RENDERING());
-        const bool useDynamicCamera = dynamicCameraSelected && !pauseForVehicle && groupPositions.size() >= 2 &&
+        const bool useDynamicCamera = coopCam.selected && !pauseForVehicle && groupPositions.size() >= 2 &&
             (gameplayView || cinematicView) && (!hasScreenFade || A::IS_SCREEN_FADED_IN());
         if (coopCam.active && !useDynamicCamera) {
             coopCam.disable();
         }
-        if (useDynamicCamera && !coopCam.active && tNow >= nextCameraAttemptMs) {
+        if (useDynamicCamera && !coopCam.active && tNow >= coopCam.nextAttemptMs) {
             if (coopCam.hasPose) {
                 coopCam.resume();
             } else {
@@ -3733,7 +3744,7 @@ void run(void*) {
                                    hasCamRot && finite(grot), grot);
                 }
             }
-            nextCameraAttemptMs = tNow + 3000;
+            coopCam.nextAttemptMs = tNow + 3000;
         }
         if (coopCam.active) {
             // Prevent cinematic black horizontal bars (idle cam / cinematic cam button) during Dynamic camera.
