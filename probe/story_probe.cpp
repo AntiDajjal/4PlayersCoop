@@ -4443,8 +4443,8 @@ void run(void*) {
             }
         }
 
-        // Draw overhead player badges (anchored to exact skel_head bone), lock-on reticles, and break-free prompts
-        if (menuAvailable && !menu.IsOpen() && hasScreenCoord) {
+        // Keep overhead player badges visible while the co-op menu is open.
+        if (menuAvailable && hasScreenCoord) {
             shvi::ui::DrawList reticles;
             constexpr std::int32_t kSkelHeadHash = static_cast<std::int32_t>(0x34C53E77u); // skel_head in build 1794606036
             const auto append_head_badge = [&](Ref ped, bool inVehNow, shvi::ui::Color accent, const char* label) {
@@ -4510,34 +4510,36 @@ void run(void*) {
                 }
             }
 
-            const auto append_lock_reticle = [&](Ref target, shvi::ui::Color color, const char* tag) {
-                if (!valid(target) || !A::DOES_ENTITY_EXIST(target)) return;
-                const Vec3 tp = target_aim_point(target, hasHumanPed);
-                if (!finite(tp)) return;
-                float sx = 0.0f, sy = 0.0f;
-                if (A::GET_SCREEN_COORD_FROM_WORLD_COORD(tp, shvi_p2u(&sx), shvi_p2u(&sy)) &&
-                    sx >= 0.02f && sx <= 0.98f && sy >= 0.02f && sy <= 0.98f) {
-                    coop_menu::Menu::AppendReticle(reticles, sx, sy, color, tag);
-                }
-            };
-            if (coopCam.active && valid(protCombat.aimLock)) {
-                append_lock_reticle(protCombat.aimLock, {80, 235, 255, 235},
-                                    protCombat.usingKeyboard ? "P1 [Q/E]" : "P1 [LB/RB]");
-            }
-            for (const auto& c : clones) {
-                if (c.wasAiming && valid(c.lastAimLock) && c.slotId < 3) {
-                    append_lock_reticle(c.lastAimLock, kCloneColors[c.slotId], kCloneTags[c.slotId]);
-                }
-                if (c.underCloseAttack && valid(c.actor) && A::DOES_ENTITY_EXIST(c.actor) && c.slotId < 3) {
-                    const Vec3 cp = A::GET_ENTITY_COORDS(c.actor, true);
+            if (!menu.IsOpen()) {
+                const auto append_lock_reticle = [&](Ref target, shvi::ui::Color color, const char* tag) {
+                    if (!valid(target) || !A::DOES_ENTITY_EXIST(target)) return;
+                    const Vec3 tp = target_aim_point(target, hasHumanPed);
+                    if (!finite(tp)) return;
                     float sx = 0.0f, sy = 0.0f;
-                    if (finite(cp) &&
-                        A::GET_SCREEN_COORD_FROM_WORLD_COORD(Vec3{cp.x, cp.y, cp.z + 1.05f},
-                                                             shvi_p2u(&sx), shvi_p2u(&sy)) &&
-                        sx >= 0.02f && sx <= 0.90f && sy >= 0.05f && sy <= 0.95f) {
-                        char promptText[48];
-                        std::snprintf(promptText, sizeof(promptText), "C%zu: Square/X/Space break free!", c.slotId + 1);
-                        reticles.push_back({shvi::ui::DrawCmd::Text, sx, sy, 0, 0, {255, 230, 80, 255}, promptText});
+                    if (A::GET_SCREEN_COORD_FROM_WORLD_COORD(tp, shvi_p2u(&sx), shvi_p2u(&sy)) &&
+                        sx >= 0.02f && sx <= 0.98f && sy >= 0.02f && sy <= 0.98f) {
+                        coop_menu::Menu::AppendReticle(reticles, sx, sy, color, tag);
+                    }
+                };
+                if (coopCam.active && valid(protCombat.aimLock)) {
+                    append_lock_reticle(protCombat.aimLock, {80, 235, 255, 235},
+                                        protCombat.usingKeyboard ? "P1 [Q/E]" : "P1 [LB/RB]");
+                }
+                for (const auto& c : clones) {
+                    if (c.wasAiming && valid(c.lastAimLock) && c.slotId < 3) {
+                        append_lock_reticle(c.lastAimLock, kCloneColors[c.slotId], kCloneTags[c.slotId]);
+                    }
+                    if (c.underCloseAttack && valid(c.actor) && A::DOES_ENTITY_EXIST(c.actor) && c.slotId < 3) {
+                        const Vec3 cp = A::GET_ENTITY_COORDS(c.actor, true);
+                        float sx = 0.0f, sy = 0.0f;
+                        if (finite(cp) &&
+                            A::GET_SCREEN_COORD_FROM_WORLD_COORD(Vec3{cp.x, cp.y, cp.z + 1.05f},
+                                                                 shvi_p2u(&sx), shvi_p2u(&sy)) &&
+                            sx >= 0.02f && sx <= 0.90f && sy >= 0.05f && sy <= 0.95f) {
+                            char promptText[48];
+                            std::snprintf(promptText, sizeof(promptText), "C%zu: Square/X/Space break free!", c.slotId + 1);
+                            reticles.push_back({shvi::ui::DrawCmd::Text, sx, sy, 0, 0, {255, 230, 80, 255}, promptText});
+                        }
                     }
                 }
             }
