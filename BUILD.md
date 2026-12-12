@@ -1,6 +1,18 @@
-# 4PlayersCoop v1.1.0 | Windows x64
+# Building 4PlayersCoop v1.1.0 for Windows x64
+
+For installation, use the compiled Windows ZIP from [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases) and the [player guide](README.md). This document covers the stable LARP 1.2.4 build. The experimental AMD host has a separate build process.
+
+## Choose the source
+
+- **Historical v1.0.0 reconstruction.** Use the [original release](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.0.0) and [archived reconstruction instructions](https://github.com/vyksav/4PlayersCoop/blob/a7847741c5223e8bee294b6802af879291815183/BUILD.md). The historical host patch and camera-only core belong to that reconstruction. It does not establish a byte-identical rebuild or serve as v1.1.0 Corresponding Source.
+- **Current checkout.** Start with the validation workflow below. It prepares dependencies, compiles, runs tests and creates a local validation pair.
+- **Matching v1.1.0 Corresponding Source ZIP.** Follow the [offline rebuild](#rebuild-the-corresponding-source-without-network-access). This archive already includes prepared sources and dependencies.
+
+## Toolchain and dependencies
 
 Use a fresh x64 Developer PowerShell for VS 2022 with MSVC v143, MASM, Windows SDK 10.0.22621.0 (including DXC), CMake 3.24+, Git, Python 3.11+ and rustup with Rust 1.98.1 x86_64-pc-windows-msvc. Tested toolset 14.42.34433, compiler 19.42.34435 and CMake 3.29.5. Use a stock toolchain environment without custom compiler wrappers or flags. No game installation is needed.
+
+Ensure MSBuild, CTest, the SDK resource compiler and the x64 compiler and assembler are on PATH. The build script locates DXC in the selected Windows SDK. The six pinned trees are LarpCity, ScriptHook VI, MinHook, Dear ImGui, Zycore and Zydis. Preparation patches LARP, ScriptHook VI and MinHook. The host uses Cargo.lock and the plugin and core share the patched SDK. See [third-party notices](THIRD_PARTY_NOTICES.md) for credits and licenses.
 
 ## Validate a checkout
 
@@ -55,9 +67,9 @@ try {
 
 The co-op executable includes bridge_regression.cpp. Each build checks all 13 CTest cases including ten WARP cases. See core/results.xml and plugin/results.xml in the work directory.
 
-## After documentation integration
+## Generate the release pair
 
-Review the final documentation and update the explicit file list in scripts/bundles.py for any new required documents. In a fresh clean checkout of the reviewed final commit, confirm its full SHA and run once with a new directory.
+For maintainers only, after review and integration. In a clean checkout, compare the full HEAD SHA with the approved revision before running the final command. Use a new work directory.
 
 ~~~powershell
 $commit = git rev-parse HEAD
@@ -65,6 +77,17 @@ python -B scripts/package-release.py --work probe/build/final --final-commit $co
 if ($LASTEXITCODE) { throw 'Packaging failed' }
 ~~~
 
-Final mode requires the exact clean descendant of the freeze base and reads files from Git objects. Check both *.inventory.txt files under dist/ before distributing. Each ZIP contains SHA256SUMS.txt for all other entries and the same PROVENANCE.json. BUILD-INPUTS.sha256 in the source ZIP lists the staged sources hashed before and after compilation. Its sorted path-to-digest dictionary encoded by Python json.dumps with sort_keys=True is hashed as buildInputsSHA256. The provenance includes all three output hashes. The outer SHA256SUMS.txt covers the pair, inventories and provenance. Hashes establish correspondence for this controlled build. They are unsigned and bit-for-bit reproducibility has not been established.
+Final mode requires a clean HEAD strictly descended from the freeze base and reads files from Git objects. Inspect both `*.inventory.txt` files in `probe/build/final/dist/`. Both archives include the player and contributor guides, changelog, launcher, configuration, NativeDB, license texts and notices.
+
+| Archive | Additional contents |
+| --- | --- |
+| `4PlayersCoop-v1.1.0-Windows-x64.zip` | The freshly built host, core and plugin |
+| `4PlayersCoop-v1.1.0-Corresponding-Source.zip` | Prepared source trees, patches, SDK, vendored Cargo dependencies, build and packaging scripts, tests and input hashes |
+
+## Verify correspondence and distribute
+
+Each ZIP contains `SHA256SUMS.txt` for all other entries and the same `PROVENANCE.json`. The source ZIP's `BUILD-INPUTS.sha256` lists staged sources checked before and after compilation. The SHA-256 of the path-to-digest dictionary serialized by Python's `json.dumps` with `sort_keys=True` is recorded as `buildInputsSHA256`. Provenance also identifies the commit, source archive and three binary hashes. The outer manifest covers the pair, inventories and provenance.
+
+These unsigned records associate one set of inputs with the outputs of that build. Bit-for-bit reproducibility would require independent rebuilds producing identical bytes and has not been established. Distribute compiled binaries through [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases). Keep them out of Git.
 
 For network distribution under GPLv3 section 6(d), provide the exact Corresponding-Source ZIP at the same location and at no extra charge for as long as the binaries are offered. Link it prominently beside the Windows download and provide the outer manifest, inventories and provenance. Automatic repository archives omit prepared dependencies. Keep [license and attribution notices](THIRD_PARTY_NOTICES.md) intact. Packaging performs no publication.

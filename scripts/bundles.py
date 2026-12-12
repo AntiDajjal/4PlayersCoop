@@ -8,7 +8,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from build import OUTPUTS
 from stage import digest
 
-COMMON = """Play-Coop.cmd README.md BUILD.md CONTRIBUTING.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md
+COMMON = """Play-Coop.cmd README.md CONTROLS.md BUILD.md CONTRIBUTING.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md
 scripts/launch-coop.ps1 runtime/shvi/coop.ini runtime/shvi/natives/1794606036.json
 docs/GTAVI-Coop-Image1.jpg docs/GTAVI-Coop-Image2.jpg docs/GTAVI-Coop-Image3.jpg""".split()
 COMMON += ['licenses/' + name for name in """

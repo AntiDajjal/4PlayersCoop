@@ -1,179 +1,135 @@
-<div align="center">
+# 4PlayersCoop for GTA VI
 
-# // 4 PLAYERS CO-OP — GTA VI
+Experience GTA VI Story Mode with up to three friends through shared-screen cooperative gameplay. Play locally on the same PC or remotely using input-streaming tools, without dedicated multiplayer servers.
 
-**Turn GTA VI Story Mode into a seamless 2, 3, or 4-player co-op experience — locally or online via Parsec.**  
-*Created by **[@vyksav](https://x.com/vyksav)***
+**v1.1.0 is in feature freeze and has not been released.** These instructions describe the upcoming stable build. Choose the matching version on [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases) before installing.
 
-<p>
-  <img alt="Players" src="https://img.shields.io/badge/Players-2%20%E2%80%A2%203%20%E2%80%A2%204%20Co--op-F58C1A?style=for-the-badge">
-  <img alt="Target" src="https://img.shields.io/badge/Target-GTA%20VI%201.0.2.1%20(LARP)-1F232A?style=for-the-badge">
-  <img alt="Scope" src="https://img.shields.io/badge/Mode-Story%20%2F%20Offline%20Only-2EA043?style=for-the-badge">
-  <img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-Welcome-3B82F6?style=for-the-badge">
-</p>
+[Installation](#clean-installation) · [Upgrade](#upgrading-from-v100) · [Full controls](CONTROLS.md) · [Changelog](CHANGELOG.md) · [Support](#support-and-bug-reports)
 
-<p>
-  <a href="#preview">Preview</a> •
-  <a href="#what-is-4-players-co-op">About</a> •
-  <a href="#features">Features</a> •
-  <a href="#quick-installation">Install</a> •
-  <a href="#play-online-with-friends-parsec">Play Online (Parsec)</a> •
-  <a href="#controls">Controls</a> •
-  <a href="#known-issues--beta-features">Known Issues</a> •
-  <a href="#contact--community">Contact</a>
-</p>
+![Shared-screen co-op in GTA VI Story Mode](docs/GTAVI-Coop-Image1.jpg)
 
-</div>
-
----
-
-## Preview
-
-<div align="center">
-  <img src="docs/GTAVI-Coop-Image1.jpg" alt="4 Players Co-op Mod — In-Game Preview 1" width="90%">
-  <br><br>
-  <table>
-    <tr>
-      <td width="50%"><img src="docs/GTAVI-Coop-Image2.jpg" alt="4 Players Co-op Mod — In-Game Preview 2" width="100%"></td>
-      <td width="50%"><img src="docs/GTAVI-Coop-Image3.jpg" alt="4 Players Co-op Mod — In-Game Preview 3" width="100%"></td>
-    </tr>
-  </table>
-</div>
-
-<div align="center">
-  <a href="https://www.youtube.com/watch?v=LuQS2LR_EJQ">
-    <img src="https://i.ytimg.com/vi/LuQS2LR_EJQ/hqdefault.jpg" alt="4 Players Co-op video review" width="480">
-  </a>
-  <br>
-  <a href="https://www.youtube.com/watch?v=LuQS2LR_EJQ">Watch the review on YouTube</a>
-</div>
-
----
-
-## What is 4 Players Co-op?
-
-**4 Players Co-op** is an open-source Story Mode mod for **GTA VI** (running on **ScriptHook VI** + **LARP**) that lets you roam, fight, and drive across the world **together with friends on the same screen** — without needing any online servers.
-
-### Play with 2, 3, or 4 Players — Effortlessly
-You don't need a full 4-player lobby to enjoy the mod:
-- **2 Players:** Spawn `P2` (`P1` + `P2`).
-- **3 Players:** Spawn `P2` and `P3` (`P1` + `P2` + `P3`).
-- **4 Players:** Spawn all 3 clones (`P1` + `P2` + `P3` + `P4`).
-- **Solo Testing:** Enable `Testing` in the Co-op Menu to switch between `P1`–`P4` using a single controller.
-
-The **Dynamic Shared Camera**, **per-player input routing**, **auto-aim**, and **overhead `P1–P4` badges** automatically scale to however many players are active.
-
----
+[More gameplay](docs/GTAVI-Coop-Image2.jpg) · [Four-player preview](docs/GTAVI-Coop-Image3.jpg) · [Video review](https://www.youtube.com/watch?v=LuQS2LR_EJQ)
 
 ## Features
 
-| Category | What's Included |
-| :--- | :--- |
-| **Dynamic Shared Camera** | Automatically frames every active player smoothly, zooms out as the squad spreads out, and adapts when everyone boards the same vehicle. |
-| **Per-Player Input Routing** | Mix and match **Controllers (Xbox / PlayStation)** and **Keyboard + Mouse** freely from the in-game menu. |
-| **Sticky Auto-Aim & Target Switching** | P1 with Dynamic Camera and P2 through P4 can lock onto human targets. With Friendly Fire on, hold aim and flick the right stick toward a teammate to select them. Center the stick before the next flick. Use `Q/E`, `LB/RB` or `L1/R1` to switch targets. |
-| **Weapons & Shared Pickups** | Real GTA VI weapon loadouts, direct weapon selection per clone, one-click `Copy protagonist weapons`, and ground item pickups with optional **Team** sharing. |
-| **Overhead `P1–P4` Badges** | Color-coded player tags anchored directly to each character's `skel_head` bone so they stay locked above heads while running, crouching, or driving. |
-| **Health Bars** | Select **Health Bars** with Enter or controller A to cycle Both (default), OFF, HUD and Overhead. The right-side HUD shows percentages even off camera. Overhead adds a bar below each visible tag. OFF keeps co-op tags. The setting is saved as `health_bars = both`, `hud`, `overhead` or `off` in `runtime/shvi/coop.ini`. Indicators disappear when the last active clone is gone. |
-| **Vehicles & Squad Safety** | Clones can drive (steering, boost, brake, smooth reverse) or ride as passengers with drive-by shooting. Friendly Fire defaults to OFF and can be toggled in the co-op menu. |
-| **Revive, Reunite & Break-Free** | Downed clones can revive automatically or manually through `P2 -> Revive P2`, auto-reunite on protagonist respawn/arrest/teleport, and can break free from grabs/animals. |
-| **Controller-Friendly Overlay Menu** | Translucent dark UI navigable entirely by controller or keyboard (`F8`, `RB + D-Pad Left`, or `L3 + R3`). |
+- Local co-op for 2, 3 or 4 players.
+- Automatic dynamic shared camera.
+- Individual keyboard and controller assignments.
+- Independent combat and target selection.
+- Cooperative driving and passenger combat.
+- Customizable player health bars.
+- Ammunition display and optional infinite ammunition.
+- Configurable Friendly Fire.
+- Manual and automatic teammate revival.
+- Individual loadouts and shared pickups.
+- Character appearance customization.
+- In-game co-op menu with controller support.
 
----
+## Requirements and compatibility
 
-## Source and build
+| Component | What you need |
+| --- | --- |
+| Platform | Windows x64 with a working LarpCity installation and its runtime prerequisites |
+| Game | Your own GTA VI Xbox Series build `1.0.2.1` with `game_scarlett_master.exe` (PE timestamp `1794606036`) |
+| Stable track | **LARP 1.2.4** is the base. Other LARP versions and forks have not been officially validated. |
+| Input | One device per simultaneous player. Keyboard and mouse count as one device. See [controller mappings](CONTROLS.md). |
 
-- [Source revisions and build instructions](BUILD.md)
-- [GPL-3.0-or-later](LICENSE) and [third-party licenses and credits](THIRD_PARTY_NOTICES.md)
+Experimental AMD support is available through a separate build based on LARP-AMD 4.6. Compatibility, performance and stability may vary across GPU models.
 
-## Quick Installation
+Keep AMD testing in a separate installation and follow that build's own instructions. Never mix its files with the stable package.
 
-> **Zero compiling required.** Just drop the release files into your existing LarpCity folder and play.
->
-> **Compatibility:** This mod was developed and tested with **LarpCity v1.2.4**. Compatibility with newer versions is not guaranteed.
+Co-op runs in offline Story Mode. Everyone shares one view. Remote desktop tools such as Parsec can stream the host's session and forward inputs. Assign each guest only their own device. The mod has no built-in network multiplayer or split-screen.
 
-### Option A — Full Co-op Experience *(Recommended)*
-Includes the **Dynamic Shared Camera** and **exclusive host input routing**.
+## Clean installation
 
-1. Make sure you have a working **LarpCity v1.2.4** setup (with `game-dir.txt` configured via `configure.cmd`).
-2. Download the matching Windows x64 ZIP and verify it against the published SHA-256 manifest.
-3. Extract the entire ZIP into the LarpCity folder next to game-dir.txt. Keep the host in bin/ and both ABI 1.8 components under runtime/shvi/. Do not mix releases.
-4. Start Play-Coop.cmd.
+1. Set up LarpCity 1.2.4 in a fresh folder. Run its `configure.cmd` and confirm that `game-dir.txt` points to the folder containing the game executable. Check that Story Mode starts, then close it.
+2. Download `4PlayersCoop-v1.1.0-Windows-x64.zip` and the release's `SHA256SUMS.txt` from [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases) when available. In PowerShell, run `Get-FileHash .\4PlayersCoop-v1.1.0-Windows-x64.zip -Algorithm SHA256` and compare the result with the ZIP's entry. Stop if they differ.
+3. Extract the **entire Windows ZIP** into LarpCity. You should see `Play-Coop.cmd`, `PROVENANCE.json` and the ZIP's own `SHA256SUMS.txt` beside `game-dir.txt`. Keep the downloaded outer checksum file elsewhere.
+4. Run **Play-Coop.cmd**. Once you can move in Story Mode, press **F8** and select **P2 → Create P2**.
 
----
+The launcher checks the packaged host (`bin/larp-coop.exe`), core (`runtime/shvi/shvi_core.dll`) and plugin (`runtime/shvi/plugins/story_probe.asi`) against both internal records. If a component fails verification, re-extract the complete matching ZIP. The package already places each file where it belongs.
 
-## Play Online with Friends (Parsec)
+## Upgrading from v1.0.0
 
-Want to play with friends over the internet? You don't need any networking setup — we strongly recommend using a low-latency remote desktop tool like **[Parsec](https://parsec.app/)** (or **Moonlight + Sunshine**):
+1. Close the game and launcher. Back up the old installation outside the destination folder. Keep **all of `profile/`**, including saves under `profile/data/` and `coop-input.cfg` there if present. Also keep `cache/`, any separate LARP `data/` or custom save and cache folders, `options.ini`, `game-dir.txt` and `runtime/shvi/coop.ini`.
+2. Install into a fresh LarpCity 1.2.4 folder as above. **Before the first co-op launch**, copy your profile and cache back to their original relative paths. The launcher uses `profile/data/` for game data and `cache/` for LARP. Check any custom paths and settings against the new installation.
+3. Compare your old `coop.ini` with the new one. Transfer supported preferences into the new file, keeping new keys and defaults. Avoid duplicate keys. Leave the new launcher, binaries, manifests and remaining runtime files intact.
+4. Load a familiar save and check devices and menu preferences. Keep the backup until you have verified your progress.
 
-1. Launch the game on the host PC using **`Play-Coop.cmd`**.
-2. Invite 1, 2, or 3 friends to your **Parsec** room.
-3. In Parsec's host permissions, grant each friend access **only to the device they will play with**:
-   - **Gamepad only** for controller players.
-   - **Keyboard / Mouse** if one friend plays on keyboard.
-4. Press **`F8`** (or **`RB + D-Pad Left`** / **`L3 + R3`**) to open the Co-op Menu:
-   - P1 is the protagonist. Choose `P2 -> Create P2`, then add P3 and P4 as needed.
-   - Assign each friend's controller or keyboard on their player page, for example **`P2 -> Device`**.
-   - Assign your own controller/keyboard under **`Protagonist -> Device`**.
-   - Turn on **`Dynamic camera`**.
-5. Jump in — your friends don't need to install the game or any mod files!
+## Mod Menu and configuration
 
----
+P1 controls the protagonist. Each friend controls a separate character (a **clone**) in slots P2–P4. Use **Testing** to try multiple characters with one device.
 
-## Controls
+Open **F8 → P1 → Device** to choose your input. Create each teammate from their own page, then choose **Device** there. If a device is reserved, change its current owner's assignment first. **Reunite team** brings teammates back to P1.
 
-### Co-op Menu
-| Action | Keyboard | Controller |
-| :--- | :--- | :--- |
-| **Open / Close Menu** | `F8` | `RB + D-Pad Left` or `L3 + R3` |
-| **Navigate** | `Arrow Keys` | `D-Pad` or `Left Stick` |
-| **Confirm / Select** | `Enter` | `A` / `Cross` |
-| **Back / Close** | `Backspace` | `B` / `Circle` |
+**Dynamic camera** starts with the first clone and restores the original view when the last one is removed. You can override it during the session or enable it solo. Under **Weapons & pickups**, choose individual or team pickups. Use a player's **Weapon** page for a specific loadout.
 
-### Gameplay
-| Action | Keyboard | Controller |
-| :--- | :--- | :--- |
-| **Move / Drive** | `W A S D` | `Left Stick` / `RT` & `LT` |
-| **Aim / Fire** | `Right Click` / `Left Click` *(or `C` / `G`)* | `LT` (`L2`) / `RT` (`R2`) |
-| **Switch Auto-Aim Target** | `Q` / `E` | `LB` / `RB` (`L1` / `R1`) or `Right Stick` |
-| **Cycle Weapon (Clones)** | `Tab` | `LB` / `L1` |
-| **Enter / Exit Vehicle** | `F` | `Y` / `Triangle` |
-| **Jump** | `Space` | `A` / `Cross` |
-| **Break Free (Grabs / Animals)** | `Space` / `E` | `X` / `Square` / `B` / `Circle` |
+Create players from the menu even if your configuration mentions automatic spawning. The current plugin ignores the legacy `clones` setting.
 
----
+The menu saves these preferences to `runtime/shvi/coop.ini`. Close the game before editing by hand.
 
-## Known Issues & Beta Features
+| Menu option | Default | Effect |
+| --- | --- | --- |
+| Health Bars | `health_bars = both` | Choose `hud`, `overhead`, `both` or `off`. Tags remain when bars are off. |
+| Ammo Display | `ammo_display = on` | Show total ammo and reload status independently of health bars. |
+| Friendly Fire | `friendly_fire = off` | Enable teammate damage and co-op targeting with `on`. |
+| Infinite Ammo | `infinite_ammo = off` | Give P2–P4 unlimited reserve with normal reloads using `on`. |
+| P2-P4 Revive | `clone_revive = manual` | Choose **Revive** on the downed player's page or set `auto` for a five-second delay. |
 
-- **Appearance Borrowing (`[Beta]`):** Reusing a live street NPC (`P2 -> Change appearance (NPC)`) can cause vehicle ejection/carjacking or ambient AI quirks. **Default Jason clones are recommended for the cleanest experience.**
-- **Story Characters (`[Beta]`):** Characters shown under `P2 -> Story Characters` depend on your current story progress. In early chapters, only registered characters appear and some (such as Lucia before her wardrobe streams in) may appear without textures.
-- **Intermittent Host/Engine Crashes:** Under LARP, occasional worker-thread crashes (`0xc0000005` in the host image) can occur independently of the mod, especially with 3 active clones during heavy streaming.
-- **Target Build:** Built and verified for GTA VI Xbox Series build `1.0.2.1` (PE timestamp `1794606036`) under LARP `1.2.4` + ScriptHook VI.
+## Controls at a glance
 
----
+| Action | Keyboard and mouse | Xbox / PlayStation |
+| --- | --- | --- |
+| Toggle menu | F8 | RB / R1 + D-pad Left, or click both sticks |
+| Select / back | Enter / Backspace | A / B or Cross / Circle |
+| Move | W A S D | Left stick |
+| Aim / fire | Right / left mouse button | LT / RT or L2 / R2 |
+| Switch targets while aiming | Q / E | Flick right stick |
+| Enter or exit a vehicle | F | Y / Triangle |
 
-## Contributing & Bug Reports
+See the **[full controls guide](CONTROLS.md)** for P1 camera modes, P2–P4 mappings, driving, Testing and fallback shortcuts.
 
-This is a community-driven project — **anyone is welcome to report a bug, suggest a feature, or open a Pull Request!**
+## Known Issues & Limitations
 
-- **Report a Bug:** Open an issue in the **[Issues](../../issues)** tab and attach your `shvi.log` (plus `crashes.log` if the game crashed).
-- **Contribute Code:** Check out **[CONTRIBUTING.md](CONTRIBUTING.md)** for repository layout, MSBuild instructions, and how to run the offline regression suite (`coop_regression.exe`).
+**Current limits**
 
----
+- P2–P4 have a smaller action set than the native protagonist. Police response and wanted levels have no dedicated shared co-op system. Do not expect equivalent behavior for each player.
+- Ammo Display shows the total for the equipped ammo type. A reliable magazine/reserve split is unavailable. The count stays hidden when the game cannot supply it.
+- **Story Characters** depends on story progress and may show missing textures. **Appearance borrowing** is experimental and can affect vehicle and NPC behavior. Keep the default Jason model for the most predictable experience.
+- AMD support remains experimental. Only LARP 1.2.4 is the stable baseline.
 
-## Contact & Community
+**Reports under investigation**
 
-Have questions, feedback, or clips of your co-op sessions? Reach out anytime:
+- Intermittent graphical issues have been reported, including a white strip along the bottom of the screen.
+- Reports of problems during protagonist transitions have not been reproduced consistently. No cause has been confirmed for either report.
 
-- **X / Twitter:** [@vyksav](https://x.com/vyksav)
-- **Fluxer:** `vyksav#5238`
-- **GitHub:** Open an [Issue](../../issues) or [Pull Request](../../pulls)
+## Development Roadmap
 
----
+| Feature | Status |
+|---|---|
+| AMD GPU Support | Experimental |
+| Migration from LARP to Vodka | Planned |
+| Split-screen Support | Planned |
+| Online Multiplayer | Planned |
+| Expanded Character Customization | Planned |
+| Co-op Police & Wanted System | Under Research |
+| Performance & Stability Improvements | Ongoing |
+| Dedicated Co-op Launcher | Under Consideration |
 
-<div align="center">
-  <sub>
-    Offline single-player story mode research project. Contains no proprietary game files.<br>
-    Not affiliated with or endorsed by Rockstar Games or Take-Two Interactive.
-  </sub>
-</div>
+Plans depend on technical feasibility and community feedback. There are no promised dates.
+
+## Support and bug reports
+
+Use [GitHub Issues](https://github.com/vyksav/4PlayersCoop/issues) for technical support and bug reports. Include the mod version and track, LARP and game builds, GPU and driver, player count, device assignments, steps to reproduce, expected and actual results, and how often it happens. For transition issues, include the starting and ending protagonists and story context.
+
+Attach relevant excerpts from `profile/logs/play.log`, `runtime/shvi/shvi.log` and, if available, `crashes.log`. Remove personal paths and identifiers first.
+
+Follow [@vyksav on X](https://x.com/vyksav) for updates. Get compiled downloads and matching source from [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases).
+
+## Credits and licenses
+
+Created by [@vyksav](https://x.com/vyksav) with contributions from the community. Thanks to the LarpCity / LARP, CNF LARP, VIctory and ScriptHook VI contributors.
+
+Project code is licensed under [GPL-3.0-or-later](LICENSE). See [third-party notices and credits](THIRD_PARTY_NOTICES.md) for upstream licenses, including NativeDB attribution. See [BUILD.md](BUILD.md) for Corresponding Source and [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
+
+This independent project contains no proprietary game files and is not affiliated with or endorsed by Rockstar Games or Take-Two Interactive.
