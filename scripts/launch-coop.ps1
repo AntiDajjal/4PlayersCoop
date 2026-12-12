@@ -17,28 +17,22 @@ $runtime = Join-Path $root 'runtime'
 $shvi = Join-Path $runtime 'shvi'
 $profile = Join-Path $root 'profile'
 $coopExe = Join-Path $bin 'larp-coop.exe'
-if (-not (Test-Path -LiteralPath $coopExe -PathType Leaf)) {
-    $coopExe = Join-Path $root 'larp-coop.exe'
-}
-
-foreach ($file in $coopExe, (Join-Path $shvi 'shvi_core.dll'), (Join-Path $shvi 'plugins\story_probe.asi')) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-        throw "Missing required co-op component: $file"
-    }
-}
-
-# Packaged hosts have their own digest. Unpackaged runs use the validated development host.
-$expectedHost = 'FBCE59F7B6E6F0C5FF9CBA0144C2BAB71506E6BB66E97687D761B5E2BD4A452A'
 $manifest = Join-Path $root 'SHA256SUMS.txt'
-if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-    $entries = @(Select-String -LiteralPath $manifest -Pattern '^([0-9a-f]{64})  bin/larp-coop\.exe$')
-    if ($entries.Count -ne 1) { throw "Missing or ambiguous co-op host digest in $manifest" }
-    $expectedHost = $entries[0].Matches[0].Groups[1].Value
+$components = @{
+    'bin/larp-coop.exe' = $coopExe
+    'runtime/shvi/shvi_core.dll' = Join-Path $shvi 'shvi_core.dll'
+    'runtime/shvi/plugins/story_probe.asi' = Join-Path $shvi 'plugins\story_probe.asi'
 }
-$actualHost = (Get-FileHash -LiteralPath $coopExe -Algorithm SHA256).Hash
-# The original v1.0.0 executable lacks the shared keyboard and mouse routing page.
-if ($actualHost -ne $expectedHost -or $actualHost -eq '04DF3D5BCEAC72F7C957271FB5CE970E9ECD7B9487BB47BE8C52573112B1D629') {
-    throw "Incompatible LARP input host at $coopExe. Use the matching co-op executable."
+$provenance = Get-Content -Raw -LiteralPath (Join-Path $root 'PROVENANCE.json') | ConvertFrom-Json
+if ($provenance.abi -ne '1.8') { throw 'Expected co-op ABI 1.8' }
+foreach ($name in $components.Keys) {
+    $pattern = '^([0-9a-f]{64})  ' + [regex]::Escape($name) + '$'
+    $entries = @(Select-String -LiteralPath $manifest -Pattern $pattern)
+    if ($entries.Count -ne 1) { throw "Missing or ambiguous digest for $name" }
+    $actual = (Get-FileHash -LiteralPath $components[$name] -Algorithm SHA256).Hash
+    if ($actual -ne $entries[0].Matches[0].Groups[1].Value -or $actual -ne $provenance.binaries.$name) {
+        throw "Incompatible component $name. Reinstall all three files from the same package."
+    }
 }
 
 $gameFile = Join-Path $larpDir 'game-dir.txt'

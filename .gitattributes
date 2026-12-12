@@ -1,1 +1,4 @@
-patches/scripthook-vi-coop.patch text eol=lf
+patches/*.patch text eol=lf
+licenses/iced-*.txt -text
+licenses/valuable-*.txt -text
+runtime/shvi/natives/*.json text eol=lf

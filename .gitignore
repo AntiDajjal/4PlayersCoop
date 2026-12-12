@@ -39,3 +39,9 @@ menu_layout_preview.png
 Thumbs.db
 .vs/
 .vscode/
+
+# Generated components and Python caches
+*.exe
+*.dll
+*.asi
+__pycache__/

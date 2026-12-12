@@ -9,18 +9,12 @@ Pull requests, bug reports, and feature ideas are very welcome!
 - `probe/coop_input_bridge.h` / `probe/coop_input_bridge.cpp` — Shared input routing bridge between the plugin and `larp-coop.exe`.
 - `probe/build/coop_regression.cpp` & `probe/build/bridge_regression.cpp` — Offline regression test suite.
 - `scripts/launch-coop.ps1` & `Play-Coop.cmd` — English plug-and-play launcher.
-- `runtime/shvi/` — Clean ScriptHook VI runtime (`shvi_core.dll`, native table `1794606036.json`, and compiled `plugins/story_probe.asi`).
+- `runtime/shvi/` contains only the default configuration and NativeDB table.
 
-## Building Locally (Windows / Visual Studio 2022)
+## Building locally
 
-1. Place the **ScriptHook VI SDK** under `external/` matching the include path in `probe/CMakeLists.txt`.
-2. Build `story_probe.asi` and the regression test executable in Release x64 using CMake / MSBuild:
-   ```powershell
-   & "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" probe/build/story_probe.vcxproj /p:Configuration=Release /p:Platform=x64 /m /nologo
-   & "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" probe/build/regression/coop_regression.vcxproj /p:Configuration=Release /p:Platform=x64 /m /nologo
-   .\probe\build\regression\Release\coop_regression.exe
-   ```
-3. Ensure `coop_regression.exe` prints `All co-op regression checks passed.` before opening a PR.
+Follow [BUILD.md](BUILD.md) for a clean build and the offline CTest commands.
+Keep all three outputs together. Never commit compiled release components.
 
 ## Pull Request Guidelines
 

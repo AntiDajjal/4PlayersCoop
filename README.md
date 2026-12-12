@@ -84,8 +84,6 @@ The **Dynamic Shared Camera**, **per-player input routing**, **auto-aim**, and *
 ## Source and build
 
 - [Source revisions and build instructions](BUILD.md)
-- [LARP v1.0.0 release reconstruction](patches/larp-v1.0.0-reconstructed.patch) and [LARP development patch](patches/larp-v1.2.4-coop.patch)
-- [ScriptHook VI patch](patches/scripthook-vi-coop.patch) and [MinHook patch](patches/minhook-coop.patch)
 - [GPL-3.0-or-later](LICENSE) and [third-party licenses and credits](THIRD_PARTY_NOTICES.md)
 
 ## Quick Installation
@@ -98,15 +96,9 @@ The **Dynamic Shared Camera**, **per-player input routing**, **auto-aim**, and *
 Includes the **Dynamic Shared Camera** and **exclusive host input routing**.
 
 1. Make sure you have a working **LarpCity v1.2.4** setup (with `game-dir.txt` configured via `configure.cmd`).
-2. Download **`4PlayersCoop-v1.0-Release.zip`** from the **[Releases](../../releases)** tab.
-3. Extract the ZIP directly into your **LarpCity** folder (next to `game-dir.txt` and `bin/`).
-4. **Important:** Move `larp-coop.exe` into the `bin/` folder of your LarpCity installation. Leaving it in the root folder may cause a startup failure (exit code 1).
-5. Double-click **`Play-Coop.cmd`** to launch GTA VI with Co-op enabled.
-
-### Option B — Plugin Only *(Existing ScriptHook VI Setup)*
-If you already run ScriptHook VI on your own LARP host:
-1. Copy `runtime/shvi/plugins/story_probe.asi` into your `shvi/plugins/` directory.
-2. *(Note: Dynamic Camera and exclusive protagonist device routing require `larp-coop.exe` from Option A.)*
+2. Download the matching Windows x64 ZIP and verify it against the published SHA-256 manifest.
+3. Extract the entire ZIP into the LarpCity folder next to game-dir.txt. Keep the host in bin/ and both ABI 1.8 components under runtime/shvi/. Do not mix releases.
+4. Start Play-Coop.cmd.
 
 ---
 
