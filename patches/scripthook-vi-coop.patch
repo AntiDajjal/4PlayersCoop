@@ -1,10 +1,11 @@
 diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
 --- a/src/games/gta6/gta6_profile.cpp
 +++ b/src/games/gta6/gta6_profile.cpp
-@@ -37,6 +37,10 @@
+@@ -37,6 +37,11 @@
  // Engine functions are bound by signature through core/engine_call.h; RAGE
  // handlers will join them once the VM's native dispatch is found.
  #include "core/engine_call.h"
++#include "core/overlay_d3d12.h"
 +#include "coop_camera_view.h"
 +#include <cmath>
 +#include <cstddef>
@@ -12,7 +13,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
  #include "core/game_profile.h"
  #include "core/log.h"
  #include "core/pattern.h"
-@@ -1035,6 +1039,7 @@ std::uint64_t NowUs() {
+@@ -1035,6 +1040,7 @@ std::uint64_t NowUs() {
  // thread if the menu was opened on another worker. Keep regular menu ticks alive.
  constexpr std::uint32_t kMainStory = 0x5B5EEFFEu;
  std::atomic<bool> g_wantStoryTick{false};
@@ -20,7 +21,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
  
  bool IsMainStoryTick() {
      __try {
-@@ -1044,6 +1049,37 @@ bool IsMainStoryTick() {
+@@ -1044,6 +1050,37 @@ bool IsMainStoryTick() {
      } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
  }
  
@@ -58,7 +59,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
  bool IsStoryObject(std::uintptr_t object, std::uint32_t program, std::uint32_t typeIndex) {
      if (!object) return false;
      const auto type = *reinterpret_cast<const std::uintptr_t*>(object);
-@@ -1090,9 +1126,12 @@ void TickAfterScriptCall() {
+@@ -1090,9 +1127,12 @@ void TickAfterScriptCall() {
      static std::atomic_flag busy = ATOMIC_FLAG_INIT;
      if (busy.test_and_set(std::memory_order_acquire)) return;
      struct Release { ~Release() { busy.clear(std::memory_order_release); } } release;
@@ -74,7 +75,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
      std::uint64_t n = ticks.fetch_add(1, std::memory_order_relaxed);
      if (n == 0) SHVI_LOG("gta6: first tick (after script_call, thread %lu)", GetCurrentThreadId());
      // T1.4 runtime check: script_call rate per tick (async continuations resume through it).
-@@ -1269,6 +1308,7 @@ public:
+@@ -1269,6 +1309,7 @@ public:
          return true;
      }
      void RemoveTick() override {
@@ -82,7 +83,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
          if (g_link.target) MH_DisableHook(g_link.target);
          if (g_call.target) MH_DisableHook(g_call.target);
          g_vi.tick = nullptr;
-@@ -1341,6 +1381,9 @@ public:
+@@ -1341,6 +1382,9 @@ public:
          if (logged.fetch_add(1) < 16)
              SHVI_LOG("gta6: script_function_call program 0x%08X (%p) offset 0x%X argc %u retc %u on thread %p", program,
                       reinterpret_cast<void*>(prog), offset, argc, retc, t_tickThread);
@@ -92,10 +93,11 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
          int heap = -2;
          if (g_heaps.imageBase) {
              HeapProbe hp{};
-@@ -1488,6 +1531,9 @@ private:
+@@ -1488,6 +1532,10 @@ private:
          };
          NativeBindReport rep = BindNativeTable(t, build_, exe.image.begin, exe.image.size, readId, engine_);
          if (build_ == 1794606036u && g_call.original) {
++            engine_.Bind<std::int32_t()>(EngineHash("VI_COOP_OVERLAY_READY"), &overlay::IsDrawing);
 +            coop_camera::Bind(engine_, exe.image.begin, exe.image.size);
 +            engine_.Bind<std::int32_t()>(EngineHash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT"),
 +                                         &RequestCoopPedRemovalContext);
@@ -105,15 +107,21 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
 diff --git a/samples/trainer/trainer.hpp b/samples/trainer/trainer.hpp
 --- a/samples/trainer/trainer.hpp
 +++ b/samples/trainer/trainer.hpp
-@@ -227,6 +227,7 @@
+@@ -223,10 +223,13 @@
+     bool showStatus = true;
+     bool pinTask = false;            // run-22 experiment, autorun step settings.pintask
+     bool runBlocked = false;         // run features marked blocked anyway: for tests and for retrying them in a run, not in the menu
++    bool requireSpawnTaskResult = false;
+ };
  
  class Trainer {
  public:
 +    Ref ConfirmedSpawn() const { return confirmedSpawn_; }
++    bool SpawnPending() const { return watch_.active || retry_.active; }
      using Exists = std::function<bool(const char*)>;
      using Clock = std::function<std::uint32_t()>;
  
-@@ -769,6 +770,7 @@
+@@ -769,6 +772,7 @@
          return guarded::Copy(out, static_cast<std::uintptr_t>(task) + 0x28, sizeof(Ref));
      }
      SpawnWatch watch_;
@@ -121,7 +129,33 @@ diff --git a/samples/trainer/trainer.hpp b/samples/trainer/trainer.hpp
      Ref lastSpawned_{};
      Ref lastCharacter_{};
      int CountModelNear(std::uint32_t kind, ModelKey model, const Vec3& pos, float radius) {
-@@ -845,6 +847,7 @@
+@@ -815,8 +819,10 @@
+         }
+     }
+     void CheckSpawnWatch() {
+-        LogNewEntities();
+-        if (watch_.active && watch_.task && watch_.changes < 14) {  // every tick: log the task whenever it changes
++        const bool requireTask = settings.requireSpawnTaskResult;
++        if (!requireTask) LogNewEntities();
++        const bool canReadTask = watch_.task && (!requireTask || watch_.pin);
++        if (watch_.active && canReadTask && watch_.changes < 14) {  // every tick: log the task whenever it changes
+             std::uint64_t q[12] = {};
+             if (ReadWordsAt(watch_.task - 0x20, q, 12) && std::memcmp(q, watch_.last, sizeof(q)) != 0) {
+                 std::memcpy(watch_.last, q, sizeof(q));
+@@ -835,20 +841,22 @@
+         }
+         if (!watch_.active || ctx_.nowMs < watch_.next) return;
+         watch_.next = ctx_.nowMs + 1000;
+-        int now = CountModelNear(watch_.kind, watch_.model, watch_.pos, 30.0f);
++        const int now = requireTask ? 0 : CountModelNear(watch_.kind, watch_.model, watch_.pos, 30.0f);
+         char m[200];
+         Ref made{};
+-        if (watch_.task && ReadTaskResult(watch_.task, &made) && Valid(made)) {
++        if (canReadTask && ReadTaskResult(watch_.task, &made) &&
++            Valid(made) && (!requireTask || A::DOES_ENTITY_EXIST(made))) {
+             ModelKey mdl = ModelOf(made);
+             Vec3 at = A::GET_ENTITY_COORDS(made, false);
+             std::snprintf(m, sizeof(m), "trainer: spawn confirmed by the task: reference %llX:%llX, model 0x%llX, at %.1f %.1f %.1f",
                            static_cast<unsigned long long>(made.lo), static_cast<unsigned long long>(made.hi), static_cast<unsigned long long>(mdl), at.x, at.y, at.z);
              Log(m);
              lastSpawned_ = made;
@@ -129,6 +163,36 @@ diff --git a/samples/trainer/trainer.hpp b/samples/trainer/trainer.hpp
              EndWatch();
              return;
          }
+-        if (watch_.task && (watch_.dumps < 3 || watch_.dumps % 10 == 0)) {
++        if (canReadTask && (watch_.dumps < 3 || watch_.dumps % 10 == 0)) {
+             DumpTask(watch_.task, "later");
+             std::vector<Ref> all(512);
+             char d[96];
+@@ -856,6 +864,12 @@
+             Log(d);
+         }
+         ++watch_.dumps;
++        if (requireTask) {
++            // Time elapsed and nearby peds cannot prove that this creation failed.
++            // Wait for the pinned task, including across cutscenes and slow streaming.
++            if (watch_.pin && FailedAtOnce(watch_.task)) EndWatch();
++            return;
++        }
+         if (now > watch_.before) {
+             std::snprintf(m, sizeof(m), "trainer: spawn confirmed: %d entit%s of model 0x%llX near the spawn point (was %d)", now, now == 1 ? "y" : "ies",
+                           static_cast<unsigned long long>(watch_.model), watch_.before);
+@@ -882,7 +896,10 @@
+         int rc = callScript_(kNativeModule, kCreatePedWrapper, a, 13, &task, 1);
+         LogScriptCall("ped creation", model, rc, task);
+         watch_.task = rc == SHVI_OK ? task : 0;
+-        if (FailedAtOnce(watch_.task)) { ScheduleRetry(true, model); return; }
++        if (FailedAtOnce(watch_.task) || (settings.requireSpawnTaskResult && rc != SHVI_OK)) {
++            ScheduleRetry(true, model);
++            return;
++        }
+         retry_.active = false;
+         PinWatchedTask();
+     }
 diff --git a/src/games/gta6/coop_camera_bridge.inl b/src/games/gta6/coop_camera_bridge.inl
 new file mode 100644
 --- /dev/null
@@ -530,3 +594,132 @@ new file mode 100644
 +
 +// The invoker returns a zero-filled result when an engine call fails.
 +inline constexpr int kCoopViewApplied = 1;
+diff --git a/src/core/overlay_d3d12.h b/src/core/overlay_d3d12.h
+--- a/src/core/overlay_d3d12.h
++++ b/src/core/overlay_d3d12.h
+@@ -27,3 +27,4 @@
+ #include "engine/draw.h"
+-
++
++#include <atomic>
+ #include <cstdint>
+@@ -54,4 +55,8 @@
+ Status GetStatus();
+-
++
++// Script ticks must not wait on the present thread or accept input for an invisible menu.
++inline std::atomic<bool> drawing{false};
++inline std::int32_t IsDrawing() { return drawing.load(std::memory_order_relaxed) ? 1 : 0; }
++
+ struct PresentContext {
+     std::uint32_t width, height, format, backBufferIndex;
+@@ -80,3 +85,4 @@
+ // Makes the next drawn frame fault inside the overlay's own present step (not in a callback).
+ void FaultNextFrame();
++void FailExecuteAllocation();
+ }  // namespace testing
+diff --git a/src/core/overlay_d3d12.cpp b/src/core/overlay_d3d12.cpp
+--- a/src/core/overlay_d3d12.cpp
++++ b/src/core/overlay_d3d12.cpp
+@@ -760,4 +760,5 @@
+     DWORD code = 0;
+     void* addr = nullptr;
++    const auto before = G->frames;
+     if (!SehRun(&DrawFrame, &a, &code, &addr)) {
+         G->disabled = true;
+@@ -765,4 +766,5 @@
+                  static_cast<unsigned long>(code), ModuleRva(addr).c_str());
+     }
++    drawing.store(G->frames != before, std::memory_order_relaxed);
+     // Success or fault: nothing the step acquired outlives the present.
+     SafeRelease(a.bb);
+@@ -962,4 +964,6 @@
+ }
+-
++
++bool failExecuteAllocation = false;  // WARP regression, set before Install
++
+ struct HookSpec {
+     const char* name;
+@@ -1003,5 +1007,12 @@
+     std::vector<void*> created;
+     for (const HookSpec& h : specs) {
+-        st = MH_CreateHook(h.target, h.detour, h.orig);
++        const bool lateAttach = h.target == t.execute;
++        st = lateAttach && failExecuteAllocation ? MH_ERROR_MEMORY_ALLOC : MH_CreateHook(h.target, h.detour, h.orig);
++        // Hosted startup captures the queue at swap-chain creation. Only late attachment
++        // needs ExecuteCommandLists, so keep the DXGI hooks when that allocation fails.
++        if (lateAttach && st == MH_ERROR_MEMORY_ALLOC) {
++            SHVI_LOG("overlay: ExecuteCommandLists allocation failed; using creation hooks only");
++            continue;
++        }
+         if (st != MH_OK) {
+             SHVI_LOG("overlay: hook %s at %s failed (%s); overlay off", h.name, ModuleRva(h.target).c_str(),
+@@ -1075,6 +1086,8 @@
+     if (G->enabled != on) SHVI_LOG("overlay: %s", on ? "enabled" : "disabled by the core (inert)");
+     G->enabled = on;
++    if (!on) drawing.store(false, std::memory_order_relaxed);
+ }
+ namespace testing {
++void FailExecuteAllocation() { failExecuteAllocation = true; }
+ void FaultNextFrame() {
+     if (!G) return;
+diff --git a/tests/overlay/warp_test.cpp b/tests/overlay/warp_test.cpp
+--- a/tests/overlay/warp_test.cpp
++++ b/tests/overlay/warp_test.cpp
+@@ -277,4 +277,5 @@
+         if (int rc = Frames(1)) return rc;
+         CHECK(ov::GetStatus().disabled);
++        CHECK(!ov::IsDrawing());
+         CheckGameKeepsGoing();
+         return -1;
+@@ -284,4 +285,5 @@
+         if (int rc = Frames(1)) return rc;
+         CHECK(ov::GetStatus().disabled);
++        CHECK(!ov::IsDrawing());
+         CheckGameKeepsGoing();
+         return -1;
+@@ -289,4 +291,5 @@
+     if (mode == "disable") {  // the core went inert: no drawing, no GPU work, until enabled again
+         ov::SetEnabled(false);
++        CHECK(!ov::IsDrawing());
+         std::uint64_t before = ov::GetStatus().frames;
+         if (int rc = Frames(5)) return rc;
+@@ -297,4 +300,5 @@
+         CHECK(IsColor(ReadPixel(320, 180), 255, 0, 0, 255));
+         CHECK(ov::GetStatus().frames == before + 3);
++        CHECK(ov::IsDrawing());
+         return -1;
+     }
+@@ -340,4 +344,6 @@
+         if (int rc = CreateGpu()) return rc;
+     }
++    CHECK(!ov::IsDrawing());
++    if (mode == "creationonly") ov::testing::FailExecuteAllocation();
+     if (!ov::Install(&list)) { std::printf("  FATAL Install failed\n"); return 1; }
+     if (!late) {
+@@ -351,3 +357,4 @@
+     if (int rc = Frames(10)) return rc;
++    CHECK(ov::IsDrawing());
+     if (int rc = ExtraMode(mode)) return rc < 0 ? 0 : rc;
+     ov::Status st = ov::GetStatus();
+@@ -400,7 +407,7 @@
+     std::string mode = argc > 1 ? argv[1] : "early";
+     static const char* modes[] = {"early", "late", "fp16", "fault", "drawfault", "closefault", "disable", "stale",
+-                                  "recreate"};
++                                  "recreate", "creationonly"};
+     if (std::find(std::begin(modes), std::end(modes), mode) == std::end(modes)) {
+-        std::printf("usage: shvi_overlay_warp early|late|fp16|fault|drawfault|closefault|disable|stale|recreate\n");
++        std::printf("usage: shvi_overlay_warp early|late|fp16|fault|drawfault|closefault|disable|stale|recreate|creationonly\n");
+         return 2;
+     }
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -246,5 +246,5 @@
+ target_link_libraries(shvi_overlay_warp PRIVATE shvi_overlay)
+ add_test(NAME overlay_warp_early COMMAND shvi_overlay_warp early)
+-foreach(mode late fp16 fault drawfault closefault disable stale recreate)
++foreach(mode creationonly late fp16 fault drawfault closefault disable stale recreate)
+   add_test(NAME overlay_warp_${mode} COMMAND shvi_overlay_warp ${mode})
+ endforeach()

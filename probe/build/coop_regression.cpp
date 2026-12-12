@@ -8,8 +8,23 @@ std::vector<std::uint64_t> args;
 std::uint64_t result[2];
 std::uint64_t occupants[4];
 int cameraReleases = 0;
+bool overlayDrawing = false;
+std::vector<bool> aimTransitions;
+bool freeAimConfirmed = false;
+Ref animal{};
+std::vector<Ref> shotOwners;
+Vec3 shotStart{};
+int muzzleIndex = 4;
 int passengers = 3;
 int unavailableSeat = -2;
+Ref deadPed{};
+
+struct DamageCall {
+    Ref actor;
+    bool allowed;
+    std::uint32_t group;
+};
+std::vector<DamageCall> damageCalls;
 
 struct RemovalMock {
     Ref actor{31, 41};
@@ -51,7 +66,34 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
-    if (hash == kPublishCoopView && args.size() == 2 && args[0] == 0 && args[1] == 0) {
+    if (hash == shvi_engine_hash("IS_PED_HUMAN")) {
+        result[0] = !same({args.at(0), args.at(1)}, animal);
+    } else if (hash == shvi_engine_hash("IS_PLAYER_FREE_AIMING")) {
+        result[0] = freeAimConfirmed;
+    } else if (hash == shvi_engine_hash("_IS_WEAPON_BINOCULARS")) {
+        result[0] = args.at(0) == 50;
+    } else if (hash == shvi_engine_hash("IS_WEAPON_A_GUN")) {
+        result[0] = args.at(0) == 51;
+    } else if (hash == shvi_engine_hash("GET_PLAYER_INDEX")) {
+        result[0] = 3;
+    } else if (hash == shvi_engine_hash("SET_PLAYER_SIMULATE_AIMING")) {
+        if (args.at(0) != 3) std::abort();
+        aimTransitions.push_back(args.at(1) != 0);
+    } else if (hash == shvi_engine_hash("SHOOT_SINGLE_BULLET_BETWEEN_COORDS")) {
+        shotOwners.push_back({args.at(7), args.at(8)});
+        std::memcpy(&shotStart.x, &args.at(0), 8);
+        std::memcpy(&shotStart.z, &args.at(1), 4);
+    } else if (hash == shvi_engine_hash("GET_CURRENT_PED_WEAPON_ENTITY_INDEX")) {
+        result[0] = 700;
+        result[1] = 4;
+    } else if (hash == shvi_engine_hash("GET_ENTITY_BONE_INDEX_BY_NAME")) {
+        result[0] = args.at(0) == 700 ? muzzleIndex : 5;
+    } else if (hash == shvi_engine_hash("GET_WORLD_POSITION_OF_ENTITY_BONE")) {
+        Vec3 point{3.5f, 0.1f, args.at(2) == 4 ? 0.75f : 0.5f};
+        std::memcpy(result, &point, sizeof(point));
+    } else if (hash == shvi_engine_hash("VI_COOP_OVERLAY_READY")) {
+        result[0] = overlayDrawing;
+    } else if (hash == kPublishCoopView && args.size() == 2 && args[0] == 0 && args[1] == 0) {
         ++cameraReleases;
     } else if (hash == shvi_engine_hash("DOES_ENTITY_EXIST")) {
         const Ref ref{args.at(0), args.at(1)};
@@ -84,6 +126,17 @@ std::uint64_t* native_call() {
     } else if (hash == shvi_engine_hash("GET_ENTITY_COORDS")) {
         const Vec3 position{static_cast<float>(args.at(1)), 0, 0};
         std::memcpy(result, &position, sizeof(position));
+    } else if (hash == shvi_engine_hash("GET_ENTITY_FORWARD_VECTOR")) {
+        const Vec3 forward{1, 0, 0};
+        std::memcpy(result, &forward, sizeof(forward));
+    } else if (hash == shvi_engine_hash("GET_ENTITY_HEADING") || hash == shvi_engine_hash("GET_VEHICLE_PED_IS_USING")) {
+        return result;
+    } else if (hash == shvi_engine_hash("GET_ENTITY_MODEL")) {
+        result[0] = 42;
+    } else if (hash == shvi_engine_hash("IS_ENTITY_DEAD")) {
+        result[0] = same({args.at(0), args.at(1)}, deadPed);
+    } else if (hash == shvi_engine_hash("SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP")) {
+        damageCalls.push_back({{args.at(0), args.at(1)}, args.at(2) != 0, static_cast<std::uint32_t>(args.at(3))});
     }
     else if (hash == shvi_engine_hash("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS")) result[0] = passengers;
     else if (hash == shvi_engine_hash("GET_PED_IN_VEHICLE_SEAT")) {
@@ -101,6 +154,418 @@ void expect(bool condition, const char* failure) {
     if (condition) return;
     std::fprintf(stderr, "%s\n", failure);
     std::exit(1);
+}
+
+void test_respawn_recovery() {
+    RespawnRecovery r;
+    using Step = RespawnRecovery::Step;
+    const Vec3 spawn{500, 25, 0};
+    expect(r.update(true, {}, true, 0) == Step::Normal, "Starting a session must not move the team.");
+    expect(r.update(false, {}, false, 100) == Step::Waiting &&
+           r.update(true, spawn, false, 9000) == Step::Waiting &&
+           r.update(true, spawn, true, 9500) == Step::Waiting,
+           "Death and loading time must not count as stable gameplay.");
+    expect(r.update(true, spawn, false, 10000) == Step::Waiting &&
+           r.update(true, spawn, true, 11000) == Step::Waiting &&
+           r.update(true, spawn, true, 12499) == Step::Waiting &&
+           r.update(true, spawn, true, 12500) == Step::Reunite,
+           "A second fade must restart the recovery interval.");
+    expect(r.reviveAt > 12500 && r.cameraAt > r.reviveAt &&
+           r.update(true, spawn, true, 12550) == Step::Normal,
+           "Reunion must happen once, before revive and camera restoration.");
+    expect(r.update(true, {}, true, 17000) == Step::Waiting &&
+           r.update(true, spawn, true, 18300) == Step::Waiting &&
+           r.update(true, spawn, true, 18600) == Step::Waiting &&
+           r.update(true, spawn, true, 19800) == Step::Reunite,
+           "A second teleport must invalidate the previous destination.");
+}
+
+void test_overlay_input() {
+    using shvi::ui::Action;
+    coop_menu::Menu menu;
+    menu.Update({});
+    expect(menu_can_draw(menu, false), "A legacy core must still support the menu.");
+    expect(!menu_can_draw(menu, true), "An unattached overlay must not open a hidden menu.");
+    overlayDrawing = true;
+    expect(menu_can_draw(menu, true), "The menu must work after the first rendered frame.");
+    menu.Handle(Action::Open);
+    g_menuOpen.store(menu.IsOpen());
+    on_key(shvi::ui::vk::Return, 1, nullptr);
+    expect(g_menuOpen.load(), "The visible menu should accept keyboard input.");
+    overlayDrawing = false;
+    expect(!menu_can_draw(menu, true) && !menu.IsOpen() && !g_menuOpen.load() &&
+           g_menuInput.Pop() == Action::None, "Overlay failure must release gameplay controls and discard input.");
+    on_key(shvi::ui::vk::Return, 0, nullptr);
+}
+
+void test_friendly_fire_preferences() {
+    const auto dir = std::filesystem::current_path() / ("coop-regression-" + std::to_string(now_ms()));
+    expect(std::filesystem::create_directory(dir), "The regression test must have an isolated preferences directory.");
+    const auto path = dir / "coop.ini";
+    const auto friendly_fire_on = [&] { return coop_setting_is(path, "friendly_fire", "on"); };
+    const auto auto_revive_on = [&] { return coop_setting_is(path, "clone_revive", "auto"); };
+    expect(!friendly_fire_on() && !auto_revive_on(), "A missing coop.ini must default to OFF and Manual.");
+    const std::string legacy = "# Co-op settings\nclones = 3\ncustom = keep\n";
+    std::ofstream(path) << legacy;
+    expect(!friendly_fire_on() && !auto_revive_on(), "Older config files must default to OFF and Manual.");
+    expect(save_coop_setting(path, "friendly_fire", "on") && friendly_fire_on(), "Friendly Fire ON must round-trip.");
+    {
+        std::ifstream saved(path);
+        const std::string contents((std::istreambuf_iterator<char>(saved)), {});
+        expect(contents == legacy + "friendly_fire = on\n", "Saving must retain legacy settings and comments.");
+    }
+    std::ofstream(path) << legacy << "friendly_fire = on # keep this comment\n";
+    expect(save_coop_setting(path, "friendly_fire", "off") && !friendly_fire_on(), "Friendly Fire OFF must round-trip.");
+    {
+        std::ifstream saved(path);
+        const std::string contents((std::istreambuf_iterator<char>(saved)), {});
+        expect(contents == legacy + "friendly_fire = off # keep this comment\n",
+               "Toggling must update the existing assignment and keep its inline comment.");
+    }
+    expect(save_coop_setting(path, "clone_revive", "auto") && auto_revive_on() &&
+           coop_setting_is(path, "friendly_fire", "off"),
+           "Auto revive must round-trip without changing the saved Friendly Fire setting.");
+    expect(save_coop_setting(path, "clone_revive", "manual") && !auto_revive_on(), "Manual revive must round-trip.");
+    std::ofstream(path) << "friendly_fire = invalid\n";
+    expect(!friendly_fire_on(), "An invalid Friendly Fire value must default to OFF.");
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
+void test_slow_clone_creation() {
+    RemovalMock engine;
+    removalMock = &engine;
+    engine.protagonist = {11, 1};
+    const Ref bystander{12, 6}, created{12, 7};
+    // Model the runtime's pinned task, with the result at +0x28 and state at +0x10.
+    std::array<std::uint64_t, 12> words{};
+    words[6] = std::uint64_t{3} << 16;
+    const auto task = reinterpret_cast<std::uint64_t>(words.data() + 4);
+    std::uint32_t clock = 1000;
+    int requests = 0, pins = 0, unpins = 0;
+    trainer::Trainer sample;
+    sample.settings.showStatus = false;
+    sample.settings.requireSpawnTaskResult = true;
+    sample.SetClock([&] { return clock; });
+    sample.SetExists([](const char*) { return true; });
+    sample.SetScriptCall([] { return true; }, [&](std::uint32_t, std::uint32_t, const std::uint64_t*,
+                                                std::uint32_t, std::uint64_t* result, std::uint32_t) {
+        ++requests;
+        *result = task;
+        return SHVI_OK;
+    });
+    sample.SetPin([&](std::uint64_t object, std::uint64_t* pin) {
+        expect(object == task, "The trainer must pin the exact creation request.");
+        ++pins;
+        *pin = 1;
+        return SHVI_OK;
+    }, [&](std::uint64_t) {
+        ++unpins;
+        return SHVI_OK;
+    });
+    skinCandidates.clear();
+    sample.Refresh();
+    sample.Tick();
+    auto* spawn = sample.Find("spawn.clone");
+    expect(spawn && sample.Activate(*spawn) && sample.SpawnPending(), "An accepted spawn must reserve its slot.");
+    skinCandidates = {bystander};
+    clock = 93000;
+    sample.Tick();
+    expect(sample.SpawnPending() && !valid(sample.ConfirmedSpawn()) && requests == 1 && pins == 1 && unpins == 0,
+           "Neither a matching nearby ped nor elapsed time may replace a pending task with a retry.");
+    words[6] = std::uint64_t{5} << 16;
+    words[9] = created.lo;
+    words[10] = created.hi;
+    clock += 1100;
+    sample.Tick();
+    expect(!sample.SpawnPending() && same(sample.ConfirmedSpawn(), created) && requests == 1 && unpins == 1,
+           "A late task must accept its own actor exactly once and release the pin.");
+
+    trainer::Trainer failed;
+    failed.settings = sample.settings;
+    failed.SetClock([&] { return clock; });
+    failed.SetExists([](const char*) { return true; });
+    failed.SetScriptCall([] { return true; }, [&](std::uint32_t, std::uint32_t, const std::uint64_t*,
+                                                std::uint32_t, std::uint64_t* result, std::uint32_t) {
+        *result = task;
+        return SHVI_OK;
+    });
+    failed.SetPin([](std::uint64_t, std::uint64_t* pin) { *pin = 2; return SHVI_OK; },
+                  [&](std::uint64_t) { ++unpins; return SHVI_OK; });
+    words[6] = std::uint64_t{3} << 16;
+    words[9] = words[10] = 0;
+    failed.Refresh();
+    failed.Tick();
+    expect(failed.Activate(*failed.Find("spawn.clone")) && failed.SpawnPending(),
+           "The failure case must begin with a pinned pending task.");
+    words[6] = std::uint64_t{5} << 16;
+    clock += 1100;
+    failed.Tick();
+    expect(!failed.SpawnPending() && !valid(failed.ConfirmedSpawn()) && unpins == 2,
+           "A terminal task with no actor must release the pin and allow a safe retry.");
+    skinCandidates.clear();
+    removalMock = nullptr;
+}
+
+void test_dead_clone() {
+    const Ref fallen{12, 2}, survivor{12, 3};
+    std::vector<CloneSlot> clones(2), corpses;
+    clones[0].actor = fallen;
+    clones[0].device = InputDevice::Keyboard;
+    clones[0].usesNpcAppearance = true;
+    clones[1].actor = survivor;
+    clones[1].slotId = 1;
+    deadPed = fallen;
+    move_dead_clones(clones, corpses, 100, true, false);
+    deadPed = {};
+    expect(clones.size() == 1 && same(clones[0].actor, survivor) &&
+           !device_in_use(clones, InputDevice::Keyboard) && corpses.size() == 1 &&
+           same(corpses[0].actor, fallen) && corpses[0].slotId == 0 && corpses[0].usesNpcAppearance,
+           "Death removes the clone from the live team and keeps its exact body and slot for revival.");
+    const auto& corpse = corpses[0];
+    expect(!auto_revive_due(corpse, false, 20000) && !auto_revive_due(corpse, true, 5099) &&
+           auto_revive_due(corpse, true, 5100), "Only Auto may revive the corpse after five seconds.");
+    corpses[0].removalDeadlineMs = 5500;
+    expect(!auto_revive_due(corpse, true, 5100), "A body being removed must not be automatically revived.");
+
+    using shvi::ui::Action;
+    coop_menu::Menu menu;
+    coop_menu::View view{};
+    view.clones[0].state = coop_menu::SlotState::Dead;
+    menu.Update(view);
+    menu.Handle(Action::Open);
+    menu.Handle(Action::Down);
+    menu.Handle(Action::Select);
+    const auto revive = menu.Handle(Action::Select);
+    expect(revive && revive->operation == coop_menu::Operation::Revive && revive->slot == 0,
+           "The dead clone's own page must offer Revive as its first action.");
+    menu.Handle(Action::Back);
+    view.hasClones = true;
+    view.cameraAvailable = true;
+    menu.Update(view);
+    for (int i = 0; i < 8; ++i) menu.Handle(Action::Down);
+    const auto mode = menu.Handle(Action::Select);
+    expect(mode && mode->operation == coop_menu::Operation::ToggleCloneRevive,
+           "The main menu must expose the Manual/Auto revive option.");
+}
+
+void test_friendly_fire_damage() {
+    const std::array<Ref, 4> team{{{11, 1}, {12, 2}, {13, 3}, {14, 4}}};
+    constexpr std::uint32_t group = 17;
+    CoopDamageRules rules(true);
+    const auto apply = [&](bool enabled) {
+        rules.ApplyProtagonist(team[0], group, enabled);
+        for (std::size_t i = 1; i < team.size(); ++i) rules.Apply(team[i], group, enabled);
+    };
+    for (const bool enabled : {false, true, false}) {
+        damageCalls.clear();
+        apply(enabled);
+        expect(damageCalls.size() == team.size(), "A live toggle must update all four co-op peds.");
+        for (std::size_t i = 0; i < team.size(); ++i) {
+            const auto& call = damageCalls[i];
+            expect(same(call.actor, team[i]) && call.allowed == enabled && call.group == group,
+                   "Only team peds and their relationship group may receive the damage override.");
+        }
+    }
+    damageCalls.clear();
+    rules.Apply(team[1], group, false);
+    expect(damageCalls.size() == 1 && !damageCalls[0].allowed,
+           "Reapplying the rule after revive must preserve Friendly Fire OFF.");
+    damageCalls.clear();
+    const Ref respawned{15, 5};
+    rules.ApplyProtagonist(respawned, group + 1, false);
+    expect(damageCalls.size() == 2 && same(damageCalls[0].actor, team[0]) &&
+           damageCalls[0].allowed && damageCalls[0].group == group &&
+           same(damageCalls[1].actor, respawned) && !damageCalls[1].allowed && damageCalls[1].group == group + 1,
+           "Protagonist replacement must restore the old ped and protect the new one.");
+    damageCalls.clear();
+    rules.Release(team[1]);
+    expect(damageCalls.size() == 1 && same(damageCalls[0].actor, team[1]) && damageCalls[0].allowed,
+           "Returning a borrowed clone to the world must clear the co-op damage rule.");
+}
+
+void test_friendly_fire_aim() {
+    const Ref protagonist{100, 3}, clone{101, 4}, npc{201, 8};
+    std::vector<CloneSlot> clones(1);
+    clones[0].actor = clone;
+    PlayerAimPose pose;
+    pose.update(true);
+    pose.update(true);
+    pose.update(false);
+    pose.update(false);
+    expect(aimTransitions == std::vector<bool>{true, false}, "Aim pose must start and stop once.");
+    expect(!supports_player_aim(50, false, true) && !supports_player_aim(52, true, true) &&
+           supports_player_aim(51, true, true), "Leave binoculars and non-gun equipment to the game.");
+    aimTransitions.clear();
+    pose.update(true, 51, 100, true);
+    pose.update(true, 51, 150, true);
+    pose.update(true, 51, 500, true);
+    freeAimConfirmed = true;
+    pose.update(true, 51, 900, true);
+    pose.update(true, 53, 950, true);
+    pose.update(false);
+    expect(aimTransitions == std::vector<bool>{true, true, false, true, false},
+           "Retry a missed initial pose, leave confirmed aim alone and reset on equipment changes.");
+    expect(team_aim(clone, protagonist, clones, true) && team_aim(protagonist, protagonist, clones, true) &&
+           !team_aim(npc, protagonist, clones, true) && !team_aim(clone, protagonist, clones, false),
+           "Only friendly fire on a teammate should use teammate animations.");
+    std::uint64_t shot = 0;
+    const auto weapon = joaat("WEAPON_PISTOL");
+    PlayerShotOrigin originResolver{true, true};
+    muzzleIndex = -1;
+    expect(originResolver.resolve(protagonist).x == 4, "Missing muzzle must use the held entity.");
+    originResolver.weaponEntity = false;
+    expect(originResolver.resolve(protagonist).z == 0.5f, "Missing weapon must use the right hand.");
+    originResolver.weaponEntity = true;
+    muzzleIndex = 4;
+    for (auto now : {1000, 1010, 1300}) {
+        fire_assisted_bullet(originResolver, protagonist, weapon, {}, shot, now, false, false, true);
+        if (now != 1010) expect(shotStart.x == 3.5f && shotStart.z == 0.75f,
+                                "P1 must emit from the exact muzzle without a second forward offset.");
+        fire_clone_weapon(clones[0], weapon, {}, now, false, false, false, false, false, true);
+        expect(shotOwners.size() == (now == 1300 ? 4 : 2) &&
+               same(shotOwners[0], protagonist) && same(shotOwners[1], clone),
+               "P1 and P2 must fire immediately and only repeat after the cooldown.");
+    }
+    ProtagonistCombatState freeAim{};
+    freeAim.wasAiming = true;
+    freeAim.freeAimUntil = 1300;
+    expect(freeAim.holdFreeAim(1050) && !freeAim.holdFreeAim(1300),
+           "A short untargeted tap should hold the pose briefly without repeating the shot.");
+    skinCandidates = {protagonist, clone, npc};
+    const Vec3 origin{};
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, false), npc) &&
+           same(find_combat_target(clone, origin, 1, 0, 40, protagonist, clones, true, false), npc),
+           "Friendly Fire OFF must keep both protagonist and clone locks on NPCs.");
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), clone) &&
+           same(find_combat_target(clone, origin, 1, 0, 40, protagonist, clones, true, true), protagonist),
+           "Friendly Fire ON must allow both directions of targeting without self-lock.");
+    expect(same(switch_aim_target_directional(npc, 1, clone, origin, 1, 0, 40,
+                protagonist, clones, true, true), protagonist),
+           "Directional target selection must include teammates with Friendly Fire ON.");
+    Ref lock = protagonist;
+    bool stickHeld = false;
+    float dx = 0, dy = 0;
+    expect(same(update_aim_lock(lock, stickHeld, clone, origin, 0, 0, 1, 0, 0, 1,
+                40, protagonist, clones, false, true, false, true, dx, dy), npc),
+           "Turning Friendly Fire OFF must invalidate a sticky teammate lock immediately.");
+    animal = Ref{250, 1};
+    const Ref nearbyNpc{251, 2};
+    skinCandidates = {animal, nearbyNpc, npc, protagonist, clone};
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, false), nearbyNpc),
+           "A nearby bird must not displace a human target.");
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), clone),
+           "With Friendly Fire, an aligned teammate must beat closer ambient pedestrians.");
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 2.4f, protagonist, clones, true, false, {}, false), animal),
+           "The separate break-free search must still detect animal attacks.");
+    lock = animal;
+    expect(same(update_aim_lock(lock, stickHeld, protagonist, origin, 0, 0, 1, 0, 0, 1,
+                40, protagonist, clones, false, true, false, true, dx, dy), nearbyNpc),
+           "Sticky lock must discard a non-human target.");
+    for (int i = 0; i < 3; ++i) {
+        expect(same(update_aim_lock(lock, stickHeld, protagonist, origin, 0, 1, 1, 0, 0, 1,
+                    40, protagonist, clones, false, true, true, true, dx, dy), clone),
+               "A held stick must select the aligned teammate once without cycling away.");
+    }
+    expect(same(switch_aim_target_directional(nearbyNpc, -1, protagonist, origin, 1, 0, 40,
+                protagonist, clones, true, false), npc), "Manual cycling must skip animals.");
+    animal = {};
+    skinCandidates = {protagonist, clone, npc};
+    deadPed = protagonist;
+    expect(same(find_combat_target(clone, origin, 1, 0, 40, protagonist, clones, true, true), npc),
+           "Friendly Fire ON must still exclude dead targets.");
+    deadPed = {};
+    skinCandidates.assign(128, npc);
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), clone),
+           "A crowded scene must not hide a clone outside the first 128 peds.");
+    expect(is_live_clone_target(clone, clones) && !is_live_clone_target({clone.lo, 9}, clones),
+           "Interaction overrides must match the entire clone reference.");
+    clones[0].removalDeadlineMs = 100;
+    expect(!is_live_clone_target(clone, clones) &&
+           same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), npc),
+           "Pending removal must exclude a clone from both targeting paths.");
+    skinCandidates.clear();
+}
+
+void test_solo_camera_and_testing() {
+    using shvi::ui::Action;
+    coop_menu::View view{};
+    view.cameraAvailable = true;
+    view.testingEnabled = true;
+    coop_menu::Menu solo;
+    solo.Update(view);
+    solo.Handle(Action::Open);
+    for (int i = 0; i < 6; ++i) solo.Handle(Action::Down);
+    const auto camera = solo.Handle(Action::Select);
+    expect(camera && camera->operation == coop_menu::Operation::Camera, "Solo camera must be selectable.");
+    CoopCamera cam{};
+    cam.supported = true;
+    cam.set_selected(true);
+    cam.enable({Vec3{1, 2, 3}}, Vec3{1, -5, 7}, 56, false, {});
+    cam.update_clone_session(false, true);
+    cam.update_clone_session(true, false);
+    expect(cam.selected && cam.active && cam.hasPose, "Preserve solo camera after the last clone leaves.");
+
+    coop_menu::Menu menu;
+    view.hasClones = view.testingAvailable = true;
+    view.clones[1].state = coop_menu::SlotState::Active;
+    menu.Update(view);
+    menu.Handle(Action::Open);
+    for (int i = 0; i < 10; ++i) menu.Handle(Action::Down);
+    menu.Handle(Action::Select);
+    menu.Handle(Action::Down);
+    const auto control = menu.Handle(Action::Select);
+    expect(control && control->operation == coop_menu::Operation::SetTestingTarget && control->slot == 2,
+           "Testing must offer an active clone without a dedicated device.");
+    const auto items = menu.Layout();
+    expect(std::any_of(items.begin(), items.end(), [](const auto& item) {
+        return item.text == "Control P3";
+    }), "A lone second clone must still be labelled P3.");
+    std::vector<CloneSlot> reordered(3);
+    reordered[0].slotId = 2;
+    reordered[1].slotId = 0;
+    reordered[2].slotId = 1;
+    std::size_t target = 0;
+    for (std::size_t n = 1; n <= 3; ++n) {
+        target = next_demo_target(target, reordered);
+        expect(target == n && coop_menu::slot_tag(target - 1) == "P" + std::to_string(n + 1),
+               "Cycling after revival must use slot numbers, regardless of actor order.");
+    }
+    expect(std::string(coop_menu::kPlayerTags.at(next_demo_target(target, reordered))) == "P1",
+           "Cycling after P4 must return to the protagonist.");
+}
+
+void test_friendly_fire_menu() {
+    using shvi::ui::Action;
+    coop_menu::Menu menu;
+    coop_menu::View view{};
+    view.hasClones = true;
+    view.cameraAvailable = true;
+    menu.Update(view);
+    menu.Handle(Action::Open);
+    for (int i = 0; i < 8; ++i) menu.Handle(Action::Down);
+    const auto shows = [&](std::string_view text) {
+        const auto layout = menu.Layout();
+        return std::any_of(layout.begin(), layout.end(), [text](const auto& cmd) { return cmd.text == text; });
+    };
+    expect(shows("Friendly Fire") && shows("OFF"), "The main menu must show Friendly Fire OFF by default.");
+    shvi::ui::InputQueue keyboard(shvi::ui::KeyMap{{}});
+    shvi::ui::InputQueue::OnKey(shvi::ui::vk::Return, 1, &keyboard);
+    const auto keyCommand = menu.Handle(keyboard.Pop());
+    expect(keyCommand && keyCommand->operation == coop_menu::Operation::ToggleFriendlyFire,
+           "Keyboard Enter must select the Friendly Fire toggle.");
+    view.friendlyFireEnabled = true;
+    menu.Update(view);
+    expect(shows("ON"), "The Friendly Fire tag must update without reopening the menu.");
+    GamepadMenuPoller poller;
+    XInputState pads[4]{};
+    const bool connected[4]{true, false, false, false};
+    WinMmPadInfo joy[kMaxWinMmPads]{};
+    pads[0].Gamepad.wButtons = kXInputA;
+    const auto event = poller.poll(pads, connected, joy, 1000);
+    const auto padCommand = menu.Handle(event.select ? Action::Select : Action::None);
+    expect(padCommand && padCommand->operation == coop_menu::Operation::ToggleFriendlyFire,
+           "Controller A must select the same Friendly Fire toggle after refreshing the menu.");
 }
 
 void test_protagonist_input() {
@@ -158,9 +623,9 @@ void test_clone_removal() {
     expect(try_remove_clone(clone, engine.protagonist, true, true) && engine.deleteCalls == previousDeletes,
            "An already-gone clone must complete without another deletion.");
 
-    // Exercise the removal path with movement, vehicle, combat and downed state.
+    // Exercise the removal path with movement, vehicle, combat and borrowed appearance.
     for (bool CloneSlot::*state : {&CloneSlot::wasMoving, &CloneSlot::wasInVeh,
-                                  &CloneSlot::wasAiming, &CloneSlot::isDowned, &CloneSlot::usesNpcAppearance}) {
+                                  &CloneSlot::wasAiming, &CloneSlot::usesNpcAppearance}) {
         ++engine.actor.hi;
         clone = {};
         clone.actor = engine.actor;
@@ -207,7 +672,7 @@ int main() {
     expect(input_preference_value(InputDevice::None, true) != input_preference_value(InputDevice::None, false),
         "Automatic and unassigned must remain distinct in the profile.");
     const auto borrow = coop_menu::Menu::AppearancePrompt(1, "Aim at an NPC");
-    expect(borrow[1].text == "Borrow appearance for Clone 2", "Confirmation must name the receiving clone.");
+    expect(borrow[1].text == "Borrow appearance for P3", "Confirmation must name the receiving clone.");
     shvi_api api{};
     api.size = sizeof(api);
     api.log = [](const char*) {};
@@ -217,7 +682,16 @@ int main() {
     api.native_exists = native_exists;
     api.world_get_all = list_mock_peds;
     shvi::api() = &api;
+    test_overlay_input();
+    test_respawn_recovery();
     test_clone_removal();
+    test_friendly_fire_preferences();
+    test_friendly_fire_damage();
+    test_friendly_fire_aim();
+    test_friendly_fire_menu();
+    test_solo_camera_and_testing();
+    test_slow_clone_creation();
+    test_dead_clone();
     skinCandidates.resize(257, Ref{11, 30});
     skinCandidates.push_back({11, 1});
     skinCandidates.push_back({11, 3});
@@ -345,6 +819,10 @@ int main() {
     menu.Handle(Action::Down);
     menu.Handle(Action::Down);
     menu.Handle(Action::Select);
+    const auto creation = menu.Layout();
+    expect(std::any_of(creation.begin(), creation.end(), [](const auto& item) {
+        return item.text == "Create P3";
+    }), "The creation button must name the same player as Testing.");
     const auto create = menu.Handle(Action::Select);
     expect(create && create->operation == coop_menu::Operation::Create && create->slot == 1,
            "Create must target the selected clone slot.");
@@ -370,7 +848,7 @@ int main() {
     };
     view.clones[1].state = coop_menu::SlotState::Removing;
     menu.Update(view);
-    expect(menu_shows("Removing...") && !menu_shows("Remove") && !menu_shows("Create"),
+    expect(menu_shows("Removing...") && !menu_shows("Remove P3") && !menu_shows("Create P3"),
            "A pending removal must show progress in the slot page without offering another remove.");
     expect(!menu.Handle(Action::Select) && menu_shows("Removing..."),
            "Pressing Select again during removal must leave the progress page in place.");
@@ -406,16 +884,16 @@ int main() {
     skinCandidates.push_back(foeA);
     skinCandidates.push_back(foeB);
     Ref lock{};
-    std::uint64_t switchMs = 0;
+    bool stickHeld = false;
     float aimDx = 0.0f, aimDy = 0.0f;
-    const Ref locked1 = update_aim_lock(lock, switchMs, prot, Vec3{0, 0, 0}, 0.0f, 0.0f,
-                                        1.0f, 0.0f, 0.0f, 1.0f, 40.0f, prot, clones, false, false, 1000, aimDx, aimDy);
+    const Ref locked1 = update_aim_lock(lock, stickHeld, prot, Vec3{0, 0, 0}, 0.0f, 0.0f,
+                                        1.0f, 0.0f, 0.0f, 1.0f, 40.0f, prot, clones, false, false, false, true, aimDx, aimDy);
     expect(same(locked1, foeA), "Auto-aim must lock onto the closest non-teammate foe.");
-    const Ref locked2 = update_aim_lock(lock, switchMs, prot, Vec3{0, 0, 0}, 0.1f, 0.0f,
-                                        1.0f, 0.0f, 0.0f, 1.0f, 40.0f, prot, clones, false, false, 1200, aimDx, aimDy);
+    const Ref locked2 = update_aim_lock(lock, stickHeld, prot, Vec3{0, 0, 0}, 0.1f, 0.0f,
+                                        1.0f, 0.0f, 0.0f, 1.0f, 40.0f, prot, clones, false, false, false, true, aimDx, aimDy);
     expect(same(locked2, foeA), "Sticky auto-aim must hold the current lock while aiming.");
-    const Ref locked3 = update_aim_lock(lock, switchMs, prot, Vec3{0, 0, 0}, 0.0f, 0.9f,
-                                        1.0f, 0.0f, 0.0f, 1.0f, 40.0f, prot, clones, false, false, 1500, aimDx, aimDy);
+    const Ref locked3 = update_aim_lock(lock, stickHeld, prot, Vec3{0, 0, 0}, 0.0f, 0.9f,
+                                        1.0f, 0.0f, 0.0f, 1.0f, 40.0f, prot, clones, false, false, false, true, aimDx, aimDy);
     expect(same(locked3, foeB), "Flicking the right stick must switch auto-aim to another target.");
     // Controller menu navigation + host_gamepad D-pad/Back/B/L3/R3 mapping test
     const auto menuPad = host_gamepad({0x0000000000003048ull, 0}); // B(0x8) | UP(0x40) | L3(0x1000) | R3(0x2000)

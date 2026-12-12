@@ -4,6 +4,27 @@ All notable changes to 4PlayersCoop will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Dynamic Camera can be enabled for solo play. Testing in the standard co-op launcher lets the main device control an active clone.
+- Friendly Fire can be toggled from the main co-op menu during gameplay. It defaults to off and is saved in `coop.ini`.
+- P2-P4 Revive can be set to Manual or Auto from the main menu. Manual is the default and the choice is saved in `coop.ini`.
+
+### Fixed
+
+- P1 releases the aiming pose when changing equipment and retries an unconfirmed aim request. Binoculars keep their normal controls.
+- Co-op auto-aim skips animals and prioritizes teammates in the aiming direction when Friendly Fire is on. Holding the right stick no longer cycles repeatedly.
+- On-foot shots now register independently of the aiming animation. P1 raises the weapon with Dynamic Camera and shots use the weapon model muzzle when available.
+
+- Player creation, Testing, overhead badges and targeting use P1 for the protagonist and P2 through P4 for teammates. Numbers stay fixed after removal or revival.
+- After a protagonist respawn, the mod waits for gameplay to resume before reuniting the team, then allows clone revivals and restores Dynamic Camera in separate stages.
+- The co-op menu keeps drawing when ScriptHook cannot allocate the optional late-attach hook. If the overlay stops rendering, the menu releases gameplay controls and ignores hidden selections.
+- Friendly Fire targeting includes co-op players in crowded areas and handles clone interaction lock-on with the standard camera.
+- A pending clone creation keeps its slot until the game confirms the result, preventing duplicate clones when a creation finishes late.
+- Dead clones leave the active team. Their bodies stay in the world and their slot offers Revive while the body exists.
+
 ## [1.1.0]
 
 ### Fixed

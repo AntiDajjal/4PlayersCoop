@@ -56,8 +56,8 @@
 
 ### Play with 2, 3, or 4 Players — Effortlessly
 You don't need a full 4-player lobby to enjoy the mod:
-- **2 Players:** Spawn `Clone 1` (`P1` + `P2`).
-- **3 Players:** Spawn `Clone 1` and `Clone 2` (`P1` + `P2` + `P3`).
+- **2 Players:** Spawn `P2` (`P1` + `P2`).
+- **3 Players:** Spawn `P2` and `P3` (`P1` + `P2` + `P3`).
 - **4 Players:** Spawn all 3 clones (`P1` + `P2` + `P3` + `P4`).
 - **Solo Testing:** Enable `Testing` in the Co-op Menu to switch between `P1`–`P4` using a single controller.
 
@@ -71,11 +71,11 @@ The **Dynamic Shared Camera**, **per-player input routing**, **auto-aim**, and *
 | :--- | :--- |
 | **Dynamic Shared Camera** | Automatically frames every active player smoothly, zooms out as the squad spreads out, and adapts when everyone boards the same vehicle. |
 | **Per-Player Input Routing** | Mix and match **Controllers (Xbox / PlayStation)** and **Keyboard + Mouse** freely from the in-game menu. |
-| **Sticky Auto-Aim & Target Switching** | Active for `P1` when Dynamic Camera is on, and always active for clones — with color-coded lock-on reticles and manual target switching (`Q/E`, `LB/RB`, `L1/R1`, or Right Stick). |
+| **Sticky Auto-Aim & Target Switching** | P1 with Dynamic Camera and P2 through P4 can lock onto human targets. With Friendly Fire on, hold aim and flick the right stick toward a teammate to select them. Center the stick before the next flick. Use `Q/E`, `LB/RB` or `L1/R1` to switch targets. |
 | **Weapons & Shared Pickups** | Real GTA VI weapon loadouts, direct weapon selection per clone, one-click `Copy protagonist weapons`, and ground item pickups with optional **Team** sharing. |
 | **Overhead `P1–P4` Badges** | Color-coded player tags anchored directly to each character's `skel_head` bone so they stay locked above heads while running, crouching, or driving. |
-| **Vehicles & Squad Safety** | Clones can drive (steering, boost, brake, smooth reverse) or ride as passengers with drive-by shooting. Friendly fire is disabled both ways (`P1 ↔ Clones`). |
-| **Revive, Reunite & Break-Free** | Downed clones stay down until manually revived from the menu (`Clone X -> Revive`), auto-reunite on protagonist respawn/arrest/teleport, and can break free from grabs/animals. |
+| **Vehicles & Squad Safety** | Clones can drive (steering, boost, brake, smooth reverse) or ride as passengers with drive-by shooting. Friendly Fire defaults to OFF and can be toggled in the co-op menu. |
+| **Revive, Reunite & Break-Free** | Downed clones can revive automatically or manually through `P2 -> Revive P2`, auto-reunite on protagonist respawn/arrest/teleport, and can break free from grabs/animals. |
 | **Controller-Friendly Overlay Menu** | Translucent dark UI navigable entirely by controller or keyboard (`F8`, `RB + D-Pad Left`, or `L3 + R3`). |
 
 ---
@@ -119,8 +119,8 @@ Want to play with friends over the internet? You don't need any networking setup
    - **Gamepad only** for controller players.
    - **Keyboard / Mouse** if one friend plays on keyboard.
 4. Press **`F8`** (or **`RB + D-Pad Left`** / **`L3 + R3`**) to open the Co-op Menu:
-   - Create `Clone 1` (and `Clone 2` / `Clone 3` as needed).
-   - Assign each friend's controller or keyboard under **`Clone X -> Device`**.
+   - P1 is the protagonist. Choose `P2 -> Create P2`, then add P3 and P4 as needed.
+   - Assign each friend's controller or keyboard on their player page, for example **`P2 -> Device`**.
    - Assign your own controller/keyboard under **`Protagonist -> Device`**.
    - Turn on **`Dynamic camera`**.
 5. Jump in — your friends don't need to install the game or any mod files!
@@ -152,8 +152,8 @@ Want to play with friends over the internet? You don't need any networking setup
 
 ## Known Issues & Beta Features
 
-- **Appearance Borrowing (`[Beta]`):** Reusing a live street NPC (`Clone X -> Change appearance (NPC)`) can cause vehicle ejection/carjacking or ambient AI quirks. **Default Jason clones are recommended for the cleanest experience.**
-- **Story Characters (`[Beta]`):** Characters shown under `Clone X -> Story Characters` depend on your current story progress. In early chapters, only registered characters appear and some (such as Lucia before her wardrobe streams in) may appear without textures.
+- **Appearance Borrowing (`[Beta]`):** Reusing a live street NPC (`P2 -> Change appearance (NPC)`) can cause vehicle ejection/carjacking or ambient AI quirks. **Default Jason clones are recommended for the cleanest experience.**
+- **Story Characters (`[Beta]`):** Characters shown under `P2 -> Story Characters` depend on your current story progress. In early chapters, only registered characters appear and some (such as Lucia before her wardrobe streams in) may appear without textures.
 - **Intermittent Host/Engine Crashes:** Under LARP, occasional worker-thread crashes (`0xc0000005` in the host image) can occur independently of the mod, especially with 3 active clones during heavy streaming.
 - **Target Build:** Built and verified for GTA VI Xbox Series build `1.0.2.1` (PE timestamp `1794606036`) under LARP `1.2.4` + ScriptHook VI.
 
