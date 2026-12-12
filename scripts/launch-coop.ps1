@@ -17,13 +17,21 @@ $runtime = Join-Path $root 'runtime'
 $shvi = Join-Path $runtime 'shvi'
 $profile = Join-Path $root 'profile'
 $coopExe = Join-Path $bin 'larp-coop.exe'
-if (-not (Test-Path -LiteralPath $coopExe -PathType Leaf)) {
-    $coopExe = Join-Path $root 'larp-coop.exe'
+$manifest = Join-Path $root 'SHA256SUMS.txt'
+$components = @{
+    'bin/larp-coop.exe' = $coopExe
+    'runtime/shvi/shvi_core.dll' = Join-Path $shvi 'shvi_core.dll'
+    'runtime/shvi/plugins/story_probe.asi' = Join-Path $shvi 'plugins\story_probe.asi'
 }
-
-foreach ($file in $coopExe, (Join-Path $shvi 'shvi_core.dll'), (Join-Path $shvi 'plugins\story_probe.asi')) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-        throw "Missing required co-op component: $file"
+$provenance = Get-Content -Raw -LiteralPath (Join-Path $root 'PROVENANCE.json') | ConvertFrom-Json
+if ($provenance.abi -ne '1.8') { throw 'Expected co-op ABI 1.8' }
+foreach ($name in $components.Keys) {
+    $pattern = '^([0-9a-f]{64})  ' + [regex]::Escape($name) + '$'
+    $entries = @(Select-String -LiteralPath $manifest -Pattern $pattern)
+    if ($entries.Count -ne 1) { throw "Missing or ambiguous digest for $name" }
+    $actual = (Get-FileHash -LiteralPath $components[$name] -Algorithm SHA256).Hash
+    if ($actual -ne $entries[0].Matches[0].Groups[1].Value -or $actual -ne $provenance.binaries.$name) {
+        throw "Incompatible component $name. Reinstall all three files from the same package."
     }
 }
 
@@ -58,7 +66,7 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_NO_MODS = '1'
-$env:LARP_CONTROLS = 'pad'
+$env:LARP_CONTROLS = 'auto'
 if ($Demo) {
     $env:LARP_COOP_DEMO = '1'
     $env:LARP_COOP_DEMO_REDIRECT = '0'

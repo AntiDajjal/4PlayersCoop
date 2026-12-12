@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shvi/vi_ui.hpp>
+#include "coop_health.h"
 
 #include <array>
 #include <cmath>
@@ -10,13 +11,20 @@
 
 namespace coop_menu {
 
+// Testing target 0 is P1. Clone targets follow their permanent slots.
+inline constexpr std::array<const char*, 4> kPlayerTags{"P1", "P2", "P3", "P4"};
+
+inline const char* slot_tag(std::size_t slot) {
+    return kPlayerTags.at(slot + 1);
+}
+
 enum class Operation {
-    Create, Remove, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
+    Create, Remove, RetryCleanup, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
-    ToggleClonePickups, ToggleSharePickups
+    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay, ToggleInfiniteAmmo
 };
-enum class SlotState { Empty, Creating, Active, Failed };
+enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
 struct Command {
     Operation operation;
@@ -52,7 +60,8 @@ struct Device {
 
 struct Slot {
     SlotState state = SlotState::Empty;
-    bool downed = false;
+    bool removalFailed = false;
+    bool retiringAppearance = false;
     std::string assignment = "Automatic";
     std::string weapon = "Unarmed";
     std::string character = "Jason";
@@ -60,8 +69,8 @@ struct Slot {
     std::vector<WeaponChoice> weapons;
     std::vector<CharacterChoice> characters;
     bool operator==(const Slot& other) const {
-        return state == other.state && downed == other.downed &&
-            assignment == other.assignment && weapon == other.weapon &&
+        return state == other.state && removalFailed == other.removalFailed &&
+            retiringAppearance == other.retiringAppearance && assignment == other.assignment && weapon == other.weapon &&
             character == other.character && devices == other.devices &&
             weapons == other.weapons && characters == other.characters;
     }
@@ -78,6 +87,11 @@ struct View {
     bool aimAvailable = false;
     bool clonePickupsEnabled = true;
     bool sharePickupsEnabled = true;
+    coop_health::Mode healthBars = coop_health::kDefaultMode;
+    bool ammoDisplay = true;
+    bool infiniteAmmo = false;
+    bool friendlyFireEnabled = false;
+    bool autoReviveClones = false;
     bool testingEnabled = false;
     bool testingAvailable = false;
     std::size_t testingTargetIndex = 0;
@@ -89,6 +103,10 @@ struct View {
             borrowingEnabled == other.borrowingEnabled && aimAvailable == other.aimAvailable &&
             clonePickupsEnabled == other.clonePickupsEnabled &&
             sharePickupsEnabled == other.sharePickupsEnabled &&
+            healthBars == other.healthBars && ammoDisplay == other.ammoDisplay &&
+            infiniteAmmo == other.infiniteAmmo &&
+            friendlyFireEnabled == other.friendlyFireEnabled &&
+            autoReviveClones == other.autoReviveClones &&
             testingEnabled == other.testingEnabled && testingAvailable == other.testingAvailable &&
             testingTargetIndex == other.testingTargetIndex &&
             testingTarget == other.testingTarget;
@@ -112,7 +130,7 @@ public:
         view_ = view;
         menu_ = std::make_unique<shvi::ui::Menu>("4 PLAYERS CO-OP");
         auto& root = menu_->Root();
-        auto& protagonist = menu_->AddPage("Protagonist");
+        auto& protagonist = menu_->AddPage(kPlayerTags[0]);
         if (view.protagonistDevices.empty()) {
             protagonist.Section("Device assignment requires the co-op input bridge");
         } else {
@@ -126,38 +144,52 @@ public:
                 else devices.Section(device.name);
             }
         }
-        root.Submenu("Protagonist", protagonist).Tag(view.protagonist, kStatus);
+        root.Submenu(kPlayerTags[0], protagonist).Tag(view.protagonist, kStatus);
 
         for (std::size_t index = 0; index < view.clones.size(); ++index) {
             const auto& slot = view.clones[index];
-            const auto name = "Clone " + std::to_string(index + 1);
+            const std::string name = slot_tag(index);
             auto& page = menu_->AddPage(name);
-            auto& devices = menu_->AddPage("Device");
-            const char* state = slot.state == SlotState::Active ? (slot.downed ? "Downed" : "Active") :
+            const char* state = slot.retiringAppearance ? (slot.removalFailed ? "Cleanup failed" : "Cleaning up...") :
+                slot.removalFailed ? "Removal failed" :
+                slot.state == SlotState::Removing ? "Removing..." :
+                slot.state == SlotState::Active ? "Active" :
+                slot.state == SlotState::Dead ? "Dead" :
                 slot.state == SlotState::Creating ? "Creating..." :
+                slot.state == SlotState::Waiting ? "Waiting for task" :
+                slot.state == SlotState::Untracked ? "Restart required" :
                 slot.state == SlotState::Failed ? "Creation failed" : "Not created";
-            const shvi::ui::Color stateColor = slot.state == SlotState::Active ? (slot.downed ? kTagDowned : kTagActive) :
-                slot.state == SlotState::Creating ? kTagCreating :
-                slot.state == SlotState::Failed ? kTagFailed : kTagMuted;
+            const shvi::ui::Color stateColor =
+                slot.state == SlotState::Creating || slot.state == SlotState::Waiting ||
+                (slot.state == SlotState::Removing && !slot.removalFailed) ? kTagCreating :
+                slot.state == SlotState::Failed || slot.state == SlotState::Untracked || slot.removalFailed ? kTagFailed :
+                slot.state == SlotState::Active ? kTagActive :
+                slot.state == SlotState::Dead ? kTagDowned : kTagMuted;
             root.Submenu(name, page).Tag(state, stateColor);
+            if (slot.removalFailed) {
+                Button(page, slot.retiringAppearance ? "Retry previous actor cleanup" : "Retry removal",
+                       {Operation::RetryCleanup, index});
+                continue;
+            }
             switch (slot.state) {
                 case SlotState::Empty:
-                    Button(page, "Create", {Operation::Create, index});
+                    Button(page, "Create " + name, {Operation::Create, index});
                     break;
                 case SlotState::Failed:
                     Button(page, "Retry creation", {Operation::Create, index});
-                    page.Section("The game did not create this clone");
+                    page.Section("The game did not create this player");
                     break;
+                case SlotState::Dead:
+                    Button(page, "Revive " + name, {Operation::Revive, index})
+                        .Hint("Revive this player next to P1");
+                    Button(page, "Remove body", {Operation::Remove, index});
+                    continue;
                 case SlotState::Active: {
-                    if (slot.downed) {
-                        Button(page, "Revive", {Operation::Revive, index})
-                            .Hint("Revive this clone next to the protagonist keeping its exact appearance");
-                    }
-                    Button(page, "Remove", {Operation::Remove, index});
+                    Button(page, "Remove " + name, {Operation::Remove, index});
                     auto& weaponPage = menu_->AddPage("Weapon");
                     page.Submenu("Weapon", weaponPage).Tag(slot.weapon, kStatus);
-                    Button(weaponPage, "Copy protagonist weapons", {Operation::CopyWeaponsToClone, index})
-                        .Hint("Copy the protagonist's current weapons to this clone");
+                    Button(weaponPage, "Copy P1 weapons", {Operation::CopyWeaponsToClone, index})
+                        .Hint("Copy P1's current weapons to this player");
                     Button(weaponPage, "Cycle weapon", {Operation::CycleCloneWeapon, index})
                         .Hint("Switch to next weapon (in-game: Tab, LB, or L1)");
                     for (const auto& w : slot.weapons) {
@@ -171,28 +203,38 @@ public:
                     skinPage.Section("Some characters may lack textures in early chapters");
                     for (const auto& ch : slot.characters) {
                         Button(skinPage, ch.name, {Operation::SetCloneCharacter, index, -1, ch.hash})
-                            .Hint("Swap this clone to a story character loaded at this story point");
+                            .Hint("Swap this player to a story character loaded at this story point");
                     }
                     auto& appearance = menu_->AddPage("Appearance (NPC) [Beta]");
                     page.Submenu("Change appearance (NPC)", appearance)
                         .Tag("Beta", kTagDowned)
                         .Hint("Experimental: NPC skins can cause vehicle/AI issues. Default Jason recommended.");
                     appearance.Section("WARNING: Experimental - may cause vehicle & AI bugs");
-                    appearance.Section("Recommended: keep default Jason clone for stability");
+                    appearance.Section("Recommended: keep default Jason model for stability");
                     Button(appearance, "Pick nearby NPC (highlighted)", {Operation::BorrowNearby, index})
                         .Hint("Highlights NPCs on screen: Left/Right cycles, Enter/A confirms");
                     Button(appearance, "Take nearest NPC now", {Operation::BorrowQuickNearest, index})
-                        .Hint("Immediately swap this clone to the closest eligible NPC");
+                        .Hint("Immediately swap this player to the closest eligible NPC");
                     if (view.aimAvailable) {
                         Button(appearance, "Aim at NPC", {Operation::BorrowAimed, index})
-                            .Hint("Aim with the protagonist and confirm with Enter or A");
+                            .Hint("Aim with P1 and confirm with Enter or A");
                     }
                     break;
                 }
+                case SlotState::Waiting:
+                    page.Section("Still checking the original request");
+                    break;
+                case SlotState::Untracked:
+                    page.Section("Restart the game before retrying");
+                    break;
                 case SlotState::Creating:
                     page.Section("Creating...");
                     break;
+                case SlotState::Removing:
+                    page.Section(slot.retiringAppearance ? "Cleaning up previous actor..." : "Removing...");
+                    continue;
             }
+            auto& devices = menu_->AddPage("Device");
             page.Submenu("Device", devices).Tag(slot.assignment, kStatus);
             for (const auto& device : slot.devices) {
                 if (device.available) Button(devices, device.name, {Operation::Assign, index, device.id});
@@ -201,37 +243,8 @@ public:
         }
 
         if (view.hasClones) Button(root, "Reunite team", {Operation::Reunite});
-        else root.Section("Reunite team requires a clone");
+        else root.Section("Reunite team requires another player");
 
-        auto& weapons = menu_->AddPage("Weapons & pickups");
-        root.Submenu("Weapons & pickups", weapons)
-            .Tag(view.clonePickupsEnabled ? (view.sharePickupsEnabled ? "Team" : "Clone") : "Off",
-                 view.clonePickupsEnabled ? kTagOn : kTagMuted);
-        if (view.hasClones) {
-            Button(weapons, "Copy protagonist weapons to all clones", {Operation::CopyWeaponsToAll})
-                .Hint("Copy the protagonist's weapons to every active clone");
-        } else {
-            weapons.Section("Create a clone to copy weapons");
-        }
-        Button(weapons, "Clone ground pickups", {Operation::ToggleClonePickups})
-            .Tag(view.clonePickupsEnabled ? "On" : "Off", view.clonePickupsEnabled ? kTagOn : kTagMuted)
-            .Hint("Allow clones to pick up items and weapons from the ground");
-        Button(weapons, "Share clone pickups", {Operation::ToggleSharePickups})
-            .Tag(view.sharePickupsEnabled ? "Team" : "Clone only", view.sharePickupsEnabled ? kTagOn : kTagMuted)
-            .Hint("Pass items picked up by a clone to the protagonist and other clones");
-        weapons.Section("Protagonist auto-aim is active with Dynamic camera");
-        weapons.Section("Clones always use auto-aim (Tab / LB / L1 cycles weapons)");
-
-        auto& appearance = menu_->AddPage("Appearance borrowing [Beta]");
-        root.Submenu("Appearance borrowing", appearance)
-            .Tag(view.borrowingEnabled ? "Beta" : "Off", view.borrowingEnabled ? kTagDowned : kTagMuted)
-            .Hint("Experimental: NPC skins may cause vehicle/AI bugs. Default Jason recommended.");
-        appearance.Section("WARNING: Experimental - NPC skins may cause vehicle/AI bugs");
-        appearance.Section("Recommended: keep default Jason clones for best stability");
-        Button(appearance, view.borrowingEnabled ? "Disable borrowing" : "Enable borrowing",
-            {Operation::ToggleAppearance});
-        appearance.Section("To test: open Clone X -> Change appearance (NPC)");
-        appearance.Section("Enter / A confirms. Backspace / B cancels.");
         if (view.cameraAvailable) {
             Button(root, "Dynamic camera", {Operation::Camera})
                 .Tag(view.cameraSelected ? "On" : "Off", view.cameraSelected ? kTagOn : kTagMuted)
@@ -240,26 +253,78 @@ public:
             root.Section("Dynamic camera unavailable");
         }
 
+        Button(root, "Health Bars", {Operation::CycleHealthBars})
+            .Tag(coop_health::labels[static_cast<unsigned>(view.healthBars)],
+                 view.healthBars == coop_health::Mode::Off ? kTagMuted : kTagOn)
+            .Hint("Cycle OFF / HUD / Overhead / Both");
+
+        Button(root, "Ammo Display", {Operation::ToggleAmmoDisplay})
+            .Tag(view.ammoDisplay ? "ON" : "OFF", view.ammoDisplay ? kTagOn : kTagMuted)
+            .Hint("Show ammunition on the side HUD");
+
+        auto& weapons = menu_->AddPage("Weapons & pickups");
+        root.Submenu("Weapons & pickups", weapons)
+            .Tag(view.clonePickupsEnabled ? (view.sharePickupsEnabled ? "Team" : "Individual") : "Off",
+                 view.clonePickupsEnabled ? kTagOn : kTagMuted);
+        if (view.hasClones) {
+            Button(weapons, "Copy P1 weapons to team", {Operation::CopyWeaponsToAll})
+                .Hint("Copy P1's weapons to every active player");
+        } else {
+            weapons.Section("Create a player to copy weapons");
+        }
+        Button(weapons, "P2-P4 ground pickups", {Operation::ToggleClonePickups})
+            .Tag(view.clonePickupsEnabled ? "On" : "Off", view.clonePickupsEnabled ? kTagOn : kTagMuted)
+            .Hint("Allow P2-P4 to pick up items and weapons from the ground");
+        Button(weapons, "Share P2-P4 pickups", {Operation::ToggleSharePickups})
+            .Tag(view.sharePickupsEnabled ? "Team" : "Individual", view.sharePickupsEnabled ? kTagOn : kTagMuted)
+            .Hint("Pass items picked up by another player to P1 and other players");
+        weapons.Section("P1 auto-aim is active with Dynamic camera");
+        weapons.Section("P2-P4 always use auto-aim (Tab / LB / L1 cycles weapons)");
+
+        Button(root, "Friendly Fire", {Operation::ToggleFriendlyFire})
+            .Tag(view.friendlyFireEnabled ? "ON" : "OFF", view.friendlyFireEnabled ? kTagOn : kTagMuted)
+            .Hint("Allow damage between co-op players");
+
+        Button(root, "Infinite Ammo", {Operation::ToggleInfiniteAmmo})
+            .Tag(view.infiniteAmmo ? "ON" : "OFF", view.infiniteAmmo ? kTagOn : kTagMuted)
+            .Hint("Unlimited reserve for P2-P4 with normal reloads");
+
+        Button(root, "P2-P4 Revive", {Operation::ToggleCloneRevive})
+            .Tag(view.autoReviveClones ? "Auto" : "Manual", view.autoReviveClones ? kTagOn : kTagMuted)
+            .Hint("Auto revives fallen players after 5 seconds");
+
+        auto& appearance = menu_->AddPage("Appearance borrowing [Beta]");
+        root.Submenu("Appearance borrowing", appearance)
+            .Tag(view.borrowingEnabled ? "Beta" : "Off", view.borrowingEnabled ? kTagDowned : kTagMuted)
+            .Hint("Experimental: NPC skins may cause vehicle/AI bugs. Default Jason recommended.");
+        appearance.Section("WARNING: Experimental - NPC skins may cause vehicle/AI bugs");
+        appearance.Section("Recommended: keep default Jason models for best stability");
+        Button(appearance, view.borrowingEnabled ? "Disable borrowing" : "Enable borrowing",
+            {Operation::ToggleAppearance});
+        appearance.Section("To test: open P2, P3 or P4 -> Change appearance (NPC)");
+        appearance.Section("Enter / A confirms. Backspace / B cancels.");
+
         auto& testing = menu_->AddPage("Testing");
         testingRootIndex_ = static_cast<int>(root.Items().size());
         root.Submenu("Testing", testing).Tag(view.testingAvailable ? view.testingTarget : "", kStatus);
         testing.Section("Live control: move characters while this page stays open (D-Pad navigates)");
         if (view.testingAvailable) {
-            Button(testing, "Control Protagonist", {Operation::SetTestingTarget, 0})
+            Button(testing, "Control " + std::string(kPlayerTags[0]), {Operation::SetTestingTarget, 0})
                 .Tag(view.testingTargetIndex == 0 ? "Active" : "", view.testingTargetIndex == 0 ? kTagActive : kTagMuted);
             for (std::size_t idx = 0; idx < view.clones.size(); ++idx) {
                 if (view.clones[idx].state != SlotState::Active) continue;
-                Button(testing, "Control Clone " + std::to_string(idx + 1), {Operation::SetTestingTarget, idx + 1})
+                Button(testing, "Control " + std::string(slot_tag(idx)), {Operation::SetTestingTarget, idx + 1})
                     .Tag(view.testingTargetIndex == idx + 1 ? "Active" : "", view.testingTargetIndex == idx + 1 ? kTagActive : kTagMuted);
             }
             Button(testing, "Cycle next character", {Operation::Transfer})
                 .Tag(view.testingTarget, kStatus)
                 .Hint("Stays in menu so you can pick the character you want");
         } else if (view.testingEnabled) {
-            testing.Section(view.hasClones ? "Assign a device to the protagonist first" : "Create a clone first");
+            testing.Section(view.hasClones ? "Assign a device to P1 first" : "Create a player first");
         } else {
-            testing.Section("Available in development and Demo mode");
+            testing.Section("Requires the co-op input host");
         }
+
         menu_->RestorePath(path);
         menu_->SetOpen(open);
     }
@@ -277,6 +342,8 @@ public:
         constexpr Color panel{13, 14, 18, 178};
         constexpr Color frame{104, 96, 90, 185};
         constexpr Color divider{255, 255, 255, 26};
+        constexpr Color rowDivider{255, 255, 255, 19};
+        constexpr Color groupDivider{255, 255, 255, 76};
         constexpr Color amber{255, 152, 41, 255};
         constexpr Color amberText{255, 192, 104, 255};
         constexpr Color muted{182, 186, 198, 255};
@@ -299,6 +366,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
+        if (isRoot) { style.maxVisible = 14; style.itemHeight *= 12.f / 14.f; }
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -306,7 +374,21 @@ public:
         const float right = style.x + style.width - style.padX;
         const float headBottom = style.y + style.headerHeight;
         const float listTop = headBottom + style.subHeight;
-        const float footerTop = listTop + shown * style.itemHeight + 0.007f;
+        // Share the original root list height between rows and decorative captions.
+        struct Group { int first; const char* caption; };
+        constexpr Group groups[] = {
+            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {8, "G A M E P L A Y"}, {12, "A D V A N C E D"}
+        };
+        constexpr float groupHeight = 0.018f;
+        constexpr float groupScale = 0.22f;
+        constexpr Color groupText{muted.r, muted.g, muted.b, 195};
+        const float listHeight = shown * style.itemHeight;
+        if (isRoot && shown > 0) {
+            for (const auto& group : groups) {
+                if (group.first >= top && group.first < top + shown) style.itemHeight -= groupHeight / shown;
+            }
+        }
+        const float footerTop = listTop + listHeight + 0.007f;
         const float panelHeight = footerTop + style.footerHeight - style.y;
         const float valueRight = right - 0.020f;
 
@@ -390,13 +472,31 @@ public:
         const int cursor = menu_->Cursor();
         const Item* active = cursor >= 0 && cursor < static_cast<int>(items.size()) ? &items[cursor] : nullptr;
         const bool hasSelection = active && active->Selectable();
+        float headingsHeight = 0.0f;
         for (int row = 0; row < shown; ++row) {
             const int index = top + row;
             const Item& item = items[static_cast<std::size_t>(index)];
             const bool selected = hasSelection && index == cursor;
-            const float rowY = listTop + row * style.itemHeight;
-            const float centerY = rowY + style.itemHeight * 0.5f;
             const float labelX = left + (isRoot ? 0.028f : 0.0f);
+            float rowY = listTop + row * style.itemHeight + headingsHeight;
+            const char* heading = nullptr;
+            if (isRoot) {
+                for (const auto& group : groups) {
+                    if (group.first == index) heading = group.caption;
+                }
+            }
+            if (heading) {
+                const float mid = rowY + groupHeight * 0.5f;
+                const float lineY = mid - borderY * 0.75f;
+                const float gap = 0.006f;
+                const float after = labelX + TextWidth(heading, groupScale, font::Bold, style) + gap;
+                rect(left, lineY, labelX - gap - left, borderY * 1.5f, groupDivider);
+                text(heading, labelX, mid, groupScale, font::Bold, groupText);
+                rect(after, lineY, right - after, borderY * 1.5f, groupDivider);
+                headingsHeight += groupHeight;
+                rowY += groupHeight;
+            }
+            const float centerY = rowY + style.itemHeight * 0.5f;
             if (selected) {
                 const float x = left - 0.006f;
                 const float y = rowY + 0.002f;
@@ -419,8 +519,9 @@ public:
                                       static_cast<std::uint8_t>(92 + 108 * weight)};
                     rect(x + shadeStart + i * step, y, step, h, shade);
                 }
-            } else if (row == 0 || !hasSelection || index - 1 != cursor) {
-                rect(left, rowY, right - left, borderY, divider);
+            }
+            if (!heading && !selected && (row == 0 || !hasSelection || index - 1 != cursor)) {
+                rect(left, rowY, right - left, borderY, isRoot && row > 0 ? rowDivider : divider);
             }
 
             if (isRoot) {
@@ -455,7 +556,7 @@ public:
         }
 
         if (static_cast<int>(items.size()) > shown) {
-            const float track = shown * style.itemHeight;
+            const float track = listHeight;
             const float thumb = track * shown / items.size();
             const float thumbY = listTop + track * top / items.size();
             rect(right + 0.007f, listTop, 0.0015f, track, divider);
@@ -494,7 +595,7 @@ public:
         using Cmd = shvi::ui::DrawCmd;
         return {
             {Cmd::Rect, 0.032f, 0.055f, 0.41f, 0.112f, {13, 14, 18, 185}, {}},
-            {Cmd::Text, 0.046f, 0.070f, 0, 0, {250, 248, 242, 255}, "Borrow appearance for Clone " + std::to_string(slot + 1)},
+            {Cmd::Text, 0.046f, 0.070f, 0, 0, {250, 248, 242, 255}, std::string("Borrow appearance for ") + slot_tag(slot)},
             {Cmd::Text, 0.046f, 0.100f, 0, 0, {218, 178, 96, 255}, instruction},
             {Cmd::Text, 0.046f, 0.130f, 0, 0, {158, 154, 144, 255}, "Left/Right or LB/RB: switch NPC | Enter/A: confirm | Backspace/B: cancel"},
             {Cmd::Rect, 0.032f, 0.055f, 0.41f, 0.0024f, {218, 178, 96, 255}, {}}
@@ -528,8 +629,11 @@ private:
             { "..##..##..", ".#..##..#.", "#........#", "#.#....#.#", ".##....##.", "..#....#..", "..#....#..", "..#....#..", "..######..", ".........." }, // Shirt
             { "..........", "...####...", "###....###", "#........#", "#...##...#", "#..#..#..#", "#..#..#..#", "#...##...#", "##########", ".........." }, // Camera
             { "...####...", "....##....", "....##....", "....##....", "...#..#...", "..#....#..", ".#......#.", "#..####..#", "#........#", ".########." }, // Testing
+            { "....##....", "..#....#..", ".#......#.", "..........", "#...##...#", "#...##...#", "..........", ".#......#.", "..#....#..", "....##...." }, // Friendly Fire
+            { "..........", ".###..###.", "##########", "##########", ".########.", "..######..", "...####...", "....##....", "..........", ".........." }, // Health Bars
+            { "..#...#...", ".###.###..", ".###.###..", ".###.###..", ".###.###..", ".###.###..", ".###.###..", "..........", ".###.###..", ".........." }, // Ammo
         };
-        constexpr std::array iconForRow{0, 1, 1, 1, 2, 3, 4, 5, 6};
+        constexpr std::array iconForRow{0, 1, 1, 1, 2, 5, 8, 9, 3, 7, 9, 1, 4, 6};
         if (static_cast<std::size_t>(index) >= iconForRow.size()) return;
         constexpr float pixelY = 0.0022f;
         const float pixelX = pixelY / aspect;

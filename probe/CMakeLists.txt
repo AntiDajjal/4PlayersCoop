@@ -21,3 +21,12 @@ option(LARP_BUILD_SHVI_CAMERA_CORE "Build ScriptHook VI with scoped co-op camera
 if(LARP_BUILD_SHVI_CAMERA_CORE)
     include(coop_camera_core.cmake)
 endif()
+
+enable_testing()
+add_executable(coop_regression build/coop_regression.cpp build/bridge_regression.cpp coop_input_bridge.cpp)
+target_compile_features(coop_regression PRIVATE cxx_std_17)
+target_include_directories(coop_regression PRIVATE
+    "${SHVI_SOURCE_DIR}/sdk/include"
+    "${SHVI_SOURCE_DIR}/samples/trainer")
+target_link_libraries(coop_regression PRIVATE user32)
+add_test(NAME coop_regression COMMAND coop_regression)
