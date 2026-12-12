@@ -40,6 +40,9 @@ struct RemovalMock {
     bool alreadyOwned = false;
     bool claimed = false;
     bool refusesRemoval = false;
+    bool mission = false, failExistence = false;
+    int claims = 0, returns = 0, clearTasks = 0, keepOff = 0;
+    int group = -1, defaultGroup = -1, blocked = -1, ambient = -1;
     int deleteCalls = 0;
     int despawnCalls = 0;
 };
@@ -119,9 +122,34 @@ std::uint64_t* native_call() {
         result[1] = removalMock->protagonist.hi;
     } else if (removalMock && hash == shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT")) {
         result[0] = removalMock->validContext;
+    } else if (removalMock && hash == shvi_engine_hash("IS_ENTITY_A_MISSION_ENTITY")) {
+        result[0] = removalMock->mission;
+    } else if (removalMock && hash == shvi_engine_hash("DOES_ENTITY_BELONG_TO_THIS_SCRIPT")) {
+        result[0] = removalMock->alreadyOwned || removalMock->claimed;
+    } else if (removalMock && hash == shvi_engine_hash("_IS_PERSISTENT_CHARACTER_VALID")) {
+        result[0] = same({args.at(0), args.at(1)}, removalMock->persistent);
+    } else if (removalMock && hash == shvi_engine_hash("SET_ENTITY_AS_NO_LONGER_NEEDED")) {
+        auto* ref = reinterpret_cast<Ref*>(args.at(0));
+        if (!same(*ref, removalMock->actor)) std::abort();
+        ++removalMock->returns;
+        if (!removalMock->refusesRemoval) removalMock->mission = false;
+        *ref = {};
+    } else if (removalMock && hash == shvi_engine_hash("SET_PED_KEEP_TASK")) {
+        if (!args.at(2)) ++removalMock->keepOff;
+    } else if (removalMock && hash == shvi_engine_hash("CLEAR_PED_TASKS")) {
+        ++removalMock->clearTasks;
+    } else if (removalMock && hash == shvi_engine_hash("SET_PED_RELATIONSHIP_GROUP_HASH")) {
+        removalMock->group = int(args.at(2));
+    } else if (removalMock && hash == shvi_engine_hash("SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH")) {
+        removalMock->defaultGroup = int(args.at(2));
+    } else if (removalMock && hash == shvi_engine_hash("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS")) {
+        removalMock->blocked = int(args.at(2));
+    } else if (removalMock && hash == shvi_engine_hash("SET_PED_CAN_PLAY_AMBIENT_ANIMS")) {
+        removalMock->ambient = int(args.at(2));
     } else if (removalMock && hash == shvi_engine_hash("SET_ENTITY_AS_MISSION_ENTITY")) {
         if (!removalMock->validContext || !same({args.at(0), args.at(1)}, removalMock->actor) ||
-            !args.at(2) || !args.at(3)) std::abort();
+            !args.at(2) || args.at(3)) std::abort();
+        ++removalMock->claims;
         removalMock->claimed = true;
     } else if (removalMock && hash == shvi_engine_hash("DELETE_PED")) {
         auto* ref = reinterpret_cast<Ref*>(args.at(0));
@@ -341,8 +369,9 @@ void test_dead_clone() {
     const auto& corpse = corpses[0];
     expect(!auto_revive_due(corpse, false, 20000) && !auto_revive_due(corpse, true, 5099) &&
            auto_revive_due(corpse, true, 5100), "Only Auto may revive the corpse after five seconds.");
-    corpses[0].removalDeadlineMs = 5500;
+    removals.emplace_back(corpse, Cleanup::Remove, 500);
     expect(!auto_revive_due(corpse, true, 5100), "A body being removed must not be automatically revived.");
+    removals.clear();
 
     using shvi::ui::Action;
     coop_menu::Menu menu;
@@ -566,10 +595,11 @@ void test_friendly_fire_aim() {
            "A crowded scene must not hide a clone outside the first 128 peds.");
     expect(is_live_clone_target(clone, clones) && !is_live_clone_target({clone.lo, 9}, clones),
            "Interaction overrides must match the entire clone reference.");
-    clones[0].removalDeadlineMs = 100;
+    removals.emplace_back(clones[0], Cleanup::Remove, 0);
     expect(!is_live_clone_target(clone, clones) &&
            same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), npc),
            "Pending removal must exclude a clone from both targeting paths.");
+    removals.clear();
     skinCandidates.clear();
 }
 
@@ -809,15 +839,15 @@ void test_health_bars() {
     std::filesystem::remove(path);
     std::filesystem::remove(dir);
     for (int i = 0; i < 20; ++i) {
-        clones[0].removalDeadlineMs = 0;
+        removals.clear();
         players.refresh(player, false, clones, {}, true, .033f);
         expect(players.slots[3].gauge.fill == .25f, "Recreated slot starts at current health.");
-        clones[0].removalDeadlineMs = 1;
+        removals.emplace_back(clones[0], Cleanup::Remove, 0);
         players.refresh(player, false, clones, {}, true, .033f);
         expect(!valid(players.slots[0].actor) && !valid(players.slots[3].actor), "Last removal hides P1 too.");
     }
     clones.resize(3);
-    clones[0].removalDeadlineMs = 0;
+    removals.clear();
     clones[1].actor = {2, 9};
     clones[1].slotId = 0;
     clones[2].actor = {3, 10};
@@ -906,67 +936,139 @@ void test_protagonist_input() {
 void test_clone_removal() {
     RemovalMock engine;
     removalMock = &engine;
+    const RemovalSupport cap{true,true,true,true,true,true,true,true,false,true,true,true,true};
     CloneSlot clone{};
     clone.actor = engine.actor;
+    clone.wasInVeh = clone.wasMoving = clone.wasAiming = true;
+    Removal r(clone, Cleanup::Remove, 0);
+    auto poll = [&](std::uint64_t now) { return poll_removal(r, engine.protagonist, cap, now); };
+    auto missing = cap;
+    missing.context = false;
+    expect(!poll_removal(r, engine.protagonist, missing, 0) && !engine.deleteCalls, "Missing bridge must fail closed.");
     engine.validContext = false;
-    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.exists &&
-           engine.deleteCalls == 0 && !engine.claimed,
-           "A tick without a script mission context must defer removal before calling the engine.");
-    engine.hasContextNative = false;
-    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.exists &&
-           engine.deleteCalls == 1 && !engine.claimed,
-           "A core without the context check must never attempt mission ownership transfer.");
-    engine.hasContextNative = true;
-    engine.validContext = true;
+    expect(!poll(1) && !engine.deleteCalls && !engine.claimed, "No deletion outside a mission context.");
+    engine.validContext = engine.alreadyOwned = true;
+    expect(poll(16) && engine.deleteCalls == 1 && !engine.claimed && !engine.exists,
+           "Consume the next eligible tick without waiting 100 ms.");
+    expect(poll(17) && engine.deleteCalls == 1, "Already absent requires no additional writes.");
+
+    engine = {};
+    engine.refusesRemoval = true;
+    r = Removal(clone, Cleanup::Replace, 0);
+    expect(!poll(0) && !poll(249) && engine.deleteCalls == 1 && same(r.actor, engine.actor),
+           "Pointer clearing cannot confirm deletion or destroy the original reference.");
+    expect(!poll(250) && engine.claims == 1 && !poll(749) && engine.deleteCalls == 2,
+           "One non-transferring claim and bounded backoff after refusal.");
+    expect(!poll(750) && !poll(4999) && !r.removalFailed && !poll(5000) && r.removalFailed,
+           "Timeout must preserve the full five seconds.");
+    const int writes = engine.deleteCalls;
+    expect(!poll(6500) && engine.deleteCalls == writes && engine.clearTasks == 1 && engine.keepOff == 1,
+           "Failed removal must stop writes and avoid repeatedly interrupting tasks.");
+    removals.push_back(r);
+    expect(detaching(engine.actor) && !detaching(engine.protagonist) &&
+           !is_combat_candidate(engine.actor, {}, engine.protagonist, {}, true, true) &&
+           find_active_clone(removals, 0) != removals.end(), "Failed replacement reserves its slot and excludes world targets.");
+    removals.clear();
+    r.start(7000);
+    expect(!poll(7000) && !poll(12000) && r.removalFailed, "A second refusal remains recoverable.");
+    r.start(13000);
+    engine.refusesRemoval = false;
+    expect(poll(13000) && engine.claims == 1 && engine.clearTasks == 1, "Retries reuse identity and preparation.");
+    engine = {};
+    engine.mission = true;
+    r = Removal(clone, Cleanup::Remove, 100);
+    expect(!poll(100) && !poll(340) && !engine.claims && !engine.deleteCalls && r.ownerMisses == 2,
+           "An unrelated mission context must not mutate an actor or trigger backoff.");
+    engine.alreadyOwned = engine.refusesRemoval = true;
+    expect(!poll(350) && engine.deleteCalls == 1, "The first matching mission owner can request deletion.");
+    engine.exists = false;
+    engine.failExistence = true;
+    expect(!poll(351) && r.faults == 1, "A zero result from a failed dispatch must not confirm deletion.");
+    engine.failExistence = false;
+    expect(poll(352) && engine.deleteCalls == 1, "Delayed disappearance is observed during backoff.");
+
+    engine = {};
+    clone.usesNpcAppearance = true;
+    clone.npcRelationship = 5;
+    clone.npcDefaultRelationship = 8;
+    clone.npcBlockedEvents = true;
+    engine.mission = engine.refusesRemoval = true;
+    r = Removal(clone, Cleanup::Reset, 0);
+    expect(!poll(0) && !engine.returns, "Do not release an NPC in a foreign mission context.");
     engine.alreadyOwned = true;
-    expect(try_remove_clone(clone, engine.protagonist, true, true) &&
-           !engine.exists && engine.deleteCalls == 2 && !engine.claimed,
-           "The original owning context should delete the ped without a transfer.");
-    engine.exists = true;
-    engine.alreadyOwned = false;
-    expect(!try_remove_clone(clone, engine.protagonist, false, true) && engine.exists,
-           "The simulated engine must refuse to delete an unclaimed ped.");
-    engine.refusesRemoval = true;
-    expect(!try_remove_clone(clone, engine.protagonist, true, true) && same(clone.actor, engine.actor),
-           "A rejected deletion must preserve the full actor reference for the next attempt.");
-    engine.refusesRemoval = false;
-    expect(try_remove_clone(clone, engine.protagonist, true, true) && !engine.exists,
-           "Claim the ped before deletion and confirm it disappeared.");
-    const int previousDeletes = engine.deleteCalls;
-    expect(try_remove_clone(clone, engine.protagonist, true, true) && engine.deleteCalls == previousDeletes,
-           "An already-gone clone must complete without another deletion.");
-
-    // Exercise the removal path with movement, vehicle, combat and borrowed appearance.
-    for (bool CloneSlot::*state : {&CloneSlot::wasMoving, &CloneSlot::wasInVeh,
-                                  &CloneSlot::wasAiming, &CloneSlot::usesNpcAppearance}) {
-        ++engine.actor.hi;
-        clone = {};
-        clone.actor = engine.actor;
-        clone.*state = true;
-        engine.exists = true;
-        engine.claimed = false;
-        expect(try_remove_clone(clone, engine.protagonist, true, true) && !engine.exists,
-               "A newly spawned clone in any tracked state must still be deleted.");
-    }
-
-    engine.exists = true;
-    const int deleteCalls = engine.deleteCalls;
-    clone.actor = engine.protagonist;
-    expect(!try_remove_clone(clone, engine.actor, true, true) && engine.deleteCalls == deleteCalls,
-           "A stale clone slot must never delete the current protagonist.");
-    clone.actor = engine.actor;
+    expect(!poll(1) && engine.returns == 1 && engine.exists && same(r.actor, engine.actor) &&
+           engine.group == 5 && engine.defaultGroup == 8 && engine.blocked == 1 && engine.ambient == 1 &&
+           engine.keepOff == 1 && !engine.claims && !engine.deleteCalls, "Return a borrowed NPC with its saved AI and groups.");
+    expect(!poll(5000) && r.removalFailed, "An NPC still on mission cannot free the slot.");
+    engine.mission = false;
+    expect(poll(6000) && engine.exists && engine.returns == 1 && !engine.deleteCalls,
+           "Late NPC release is confirmed without deleting the NPC.");
+    clone.usesNpcAppearance = false;
     clone.persChar = engine.persistent;
-    engine.persistentActor = engine.protagonist;
-    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.despawnCalls == 0,
-           "A persistent character that now refers to another actor must be left alone.");
+    r = Removal(clone, Cleanup::Replace, 0);
+    expect(!poll(0) && !engine.despawnCalls, "A changed persistent mapping must not despawn another actor.");
     engine.persistentActor = engine.actor;
-    engine.refusesRemoval = true;
-    expect(!try_remove_clone(clone, engine.protagonist, true, true) && engine.despawnCalls == 1,
-           "Sending a persistent despawn request must not count as completed while the actor exists.");
+    expect(!poll(10) && engine.despawnCalls == 1, "Keep a rejected persistent despawn pending.");
     engine.refusesRemoval = false;
-    expect(try_remove_clone(clone, engine.protagonist, true, true) && !engine.exists &&
-           engine.despawnCalls == 2 && engine.deleteCalls == deleteCalls,
-           "A persistent actor must be removed through its own despawn native.");
+    expect(poll(260) && engine.despawnCalls == 2 && !engine.deleteCalls, "Only use mapped persistent despawn.");
+    engine = {};
+    clone = {};
+    clone.actor = engine.protagonist;
+    r = Removal(clone, Cleanup::Remove, 0);
+    expect(!poll_removal(r, engine.actor, cap, 0) && !engine.deleteCalls, "Protect the live protagonist.");
+    PlayerAimPose pose;
+    pose.update(true, 42);
+    ProtagonistCombatState combat{};
+    combat.wasAiming = true;
+    combat.aimLock = engine.actor;
+    PassengerEntry passenger;
+    passenger.nearest = {22, 41};
+    passenger.checkAgainMs = 123;
+    passenger.redirect(true);
+    PlayerIndicators indicators{};
+    indicators.slots[0].actor = engine.protagonist;
+    indicators.slots[1].actor = engine.actor;
+    shvi::ui::DrawList marks(2);
+    CoopCamera camera{};
+    camera.supported = true;
+    camera.update_clone_session(false, true);
+    camera.resume();
+    const auto releases = cameraReleases;
+    set_demo_target(1);
+    restore_solo(engine.protagonist, true, pose, combat, passenger, camera, indicators, marks);
+    expect(!pose.active && !combat.wasAiming && !valid(combat.aimLock) && !g_demoTarget &&
+           !passenger.redirecting && !valid(passenger.nearest) && !passenger.checkAgainMs &&
+           !camera.active && !camera.selected && cameraReleases == releases + 1 &&
+           !valid(indicators.slots[0].actor) && !valid(indicators.slots[1].actor) && marks.empty(),
+           "Last detachment restores P1 aim, camera, controls, vehicle cache, tags and health HUD.");
+    aimTransitions.clear();
+    cameraReleases = releases;
+    int freed = 0, created = 0;
+    const auto advance = [&](std::uint64_t now) {
+        advance_cleanup(removals.begin(), engine.protagonist, cap, now,
+            [&](std::size_t slot) { expect(!cleaning(slot), "Release only after confirmation."); ++freed; },
+            [&](std::size_t slot) { expect(!cleaning(slot), "Reset requires an empty slot."); ++created; return true; });
+    };
+    clone.actor = engine.actor;
+    removals.emplace_back(clone, Cleanup::Replace, 0);
+    advance(0);
+    expect(cleaning(0) && !freed && !created, "A live predecessor blocks a second replacement.");
+    engine.exists = false;
+    advance(1);
+    expect(!cleaning(0) && !freed && !created, "Retiring an appearance preserves the successor and device.");
+    removals.emplace_back(clone, Cleanup::Reset, 0);
+    advance(2);
+    expect(created == 1 && !freed && !cleaning(0), "Default appearance is queued exactly once.");
+    engine.deleteCalls = 0;
+    for (int cycle = 0; cycle < 32; ++cycle) {
+        engine.exists = engine.alreadyOwned = true;
+        ++engine.actor.hi;
+        clone.actor = engine.actor;
+        removals.emplace_back(clone, Cleanup::Remove, 0);
+        advance(0);
+        expect(!cleaning(0) && freed == cycle + 1 && !engine.exists, "Fresh actor releases one device.");
+        expect(!detaching(clone.actor) && engine.deleteCalls == cycle + 1, "No stale references across generations.");
+    }
     removalMock = nullptr;
 }
 }
@@ -993,6 +1095,9 @@ int main() {
     api.native_push64 = native_push;
     api.native_call = native_call;
     api.native_exists = native_exists;
+    api.native_call_succeeded = [] {
+        return removalMock && removalMock->failExistence && hash == shvi_engine_hash("DOES_ENTITY_EXIST") ? 0 : 1;
+    };
     api.world_get_all = list_mock_peds;
     shvi::api() = &api;
     test_overlay_input();
@@ -1171,13 +1276,18 @@ int main() {
     menu.Handle(Action::Back);
     expect(menu_shows("Removing..."), "A pending removal must also be visible in the main menu.");
     menu.Handle(Action::Select);
-    view.clones[1].state = coop_menu::SlotState::Active;
     view.clones[1].removalFailed = true;
     menu.Update(view);
-    expect(menu_shows("Retry removal"), "A timeout must offer a retry for the still-active slot.");
+    expect(menu_shows("Retry removal") && !menu_shows("Device") && !menu_shows("Revive P3"),
+           "Timeout offers only retry for the reserved slot.");
     const auto retry = menu.Handle(Action::Select);
-    expect(retry && retry->operation == coop_menu::Operation::Remove && retry->slot == 1,
-           "Retry must remove the same slot.");
+    expect(retry && retry->operation == coop_menu::Operation::RetryCleanup && retry->slot == 1,
+           "Retry must resolve the reserved slot.");
+    view.clones[1].retiringAppearance = true;
+    menu.Update(view);
+    expect(menu_shows("Retry previous actor cleanup") && !menu_shows("Remove P3"),
+           "A failed replacement cannot delete its successor.");
+    view.clones[1].retiringAppearance = false;
     view.clones[1].state = coop_menu::SlotState::Empty;
     view.clones[1].removalFailed = false;
     menu.Update(view);

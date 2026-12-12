@@ -19,7 +19,7 @@ inline const char* slot_tag(std::size_t slot) {
 }
 
 enum class Operation {
-    Create, Remove, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
+    Create, Remove, RetryCleanup, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars
@@ -61,6 +61,7 @@ struct Device {
 struct Slot {
     SlotState state = SlotState::Empty;
     bool removalFailed = false;
+    bool retiringAppearance = false;
     std::string assignment = "Automatic";
     std::string weapon = "Unarmed";
     std::string character = "Jason";
@@ -69,7 +70,7 @@ struct Slot {
     std::vector<CharacterChoice> characters;
     bool operator==(const Slot& other) const {
         return state == other.state && removalFailed == other.removalFailed &&
-            assignment == other.assignment && weapon == other.weapon &&
+            retiringAppearance == other.retiringAppearance && assignment == other.assignment && weapon == other.weapon &&
             character == other.character && devices == other.devices &&
             weapons == other.weapons && characters == other.characters;
     }
@@ -146,18 +147,24 @@ public:
             const auto& slot = view.clones[index];
             const std::string name = slot_tag(index);
             auto& page = menu_->AddPage(name);
-            const char* state = slot.state == SlotState::Removing ? "Removing..." :
+            const char* state = slot.retiringAppearance ? (slot.removalFailed ? "Cleanup failed" : "Cleaning up...") :
                 slot.removalFailed ? "Removal failed" :
+                slot.state == SlotState::Removing ? "Removing..." :
                 slot.state == SlotState::Active ? "Active" :
                 slot.state == SlotState::Dead ? "Dead" :
                 slot.state == SlotState::Creating ? "Creating..." :
                 slot.state == SlotState::Failed ? "Creation failed" : "Not created";
             const shvi::ui::Color stateColor =
-                slot.state == SlotState::Creating || slot.state == SlotState::Removing ? kTagCreating :
+                slot.state == SlotState::Creating || (slot.state == SlotState::Removing && !slot.removalFailed) ? kTagCreating :
                 slot.state == SlotState::Failed || slot.removalFailed ? kTagFailed :
                 slot.state == SlotState::Active ? kTagActive :
                 slot.state == SlotState::Dead ? kTagDowned : kTagMuted;
             root.Submenu(name, page).Tag(state, stateColor);
+            if (slot.removalFailed) {
+                Button(page, slot.retiringAppearance ? "Retry previous actor cleanup" : "Retry removal",
+                       {Operation::RetryCleanup, index});
+                continue;
+            }
             switch (slot.state) {
                 case SlotState::Empty:
                     Button(page, "Create " + name, {Operation::Create, index});
@@ -169,10 +176,10 @@ public:
                 case SlotState::Dead:
                     Button(page, "Revive " + name, {Operation::Revive, index})
                         .Hint("Revive this player next to P1");
-                    Button(page, slot.removalFailed ? "Retry removal" : "Remove body", {Operation::Remove, index});
+                    Button(page, "Remove body", {Operation::Remove, index});
                     continue;
                 case SlotState::Active: {
-                    Button(page, slot.removalFailed ? "Retry removal" : "Remove " + name, {Operation::Remove, index});
+                    Button(page, "Remove " + name, {Operation::Remove, index});
                     auto& weaponPage = menu_->AddPage("Weapon");
                     page.Submenu("Weapon", weaponPage).Tag(slot.weapon, kStatus);
                     Button(weaponPage, "Copy P1 weapons", {Operation::CopyWeaponsToClone, index})
@@ -212,7 +219,7 @@ public:
                     page.Section("Creating...");
                     break;
                 case SlotState::Removing:
-                    page.Section("Removing...");
+                    page.Section(slot.retiringAppearance ? "Cleaning up previous actor..." : "Removing...");
                     continue;
             }
             auto& devices = menu_->AddPage("Device");

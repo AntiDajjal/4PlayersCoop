@@ -723,3 +723,62 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 +foreach(mode creationonly late fp16 fault drawfault closefault disable stale recreate)
    add_test(NAME overlay_warp_${mode} COMMAND shvi_overlay_warp ${mode})
  endforeach()
+diff --git a/sdk/include/shvi/shvi.h b/sdk/include/shvi/shvi.h
+--- a/sdk/include/shvi/shvi.h
++++ b/sdk/include/shvi/shvi.h
+@@ -60,5 +60,5 @@
+
+ #define SHVI_ABI_MAJOR 1
+-#define SHVI_ABI_MINOR 7
++#define SHVI_ABI_MINOR 8
+
+ #define SHVI_OK               0
+@@ -195,4 +195,7 @@
+     int       (*script_object_pin)(uint64_t object, uint64_t* pin);
+     int       (*script_object_unpin)(uint64_t pin);
++    /* Co-op ABI 1.8. Check immediately after native_call in the same
++       script callback. Success means dispatched, not accepted by the game. */
++    int       (*native_call_succeeded)(void);
+ } shvi_api;
+
+diff --git a/src/core/core_main.cpp b/src/core/core_main.cpp
+--- a/src/core/core_main.cpp
++++ b/src/core/core_main.cpp
+@@ -213,5 +213,9 @@
+     g->invoker->Push64(v);
+ }
++thread_local bool lastDispatchOk = false;
++int ApiNativeCallSucceeded() { return lastDispatchOk ? 1 : 0; }
++
+ std::uint64_t* ApiNativeCall() {
++    lastDispatchOk = false;
+     std::memset(g_zero, 0, sizeof(g_zero));
+     if (!g || !g->invoker) return g_zero;
+@@ -227,5 +231,7 @@
+         return g_zero;
+     }
+-    return g->invoker->Call();
++    auto* result = g->invoker->Call();
++    lastDispatchOk = !g->invoker->LastCallFailed();
++    return result;
+ }
+ int ApiNativeExists(std::uint64_t hash) {
+@@ -394,4 +400,5 @@
+     ApiScriptFunctionCall,                     // 1.6
+     ApiScriptObjectPin, ApiScriptObjectUnpin,  // 1.7
++    ApiNativeCallSucceeded,                    // 1.8
+ };
+
+diff --git a/tests/tests.cpp b/tests/tests.cpp
+--- a/tests/tests.cpp
++++ b/tests/tests.cpp
+@@ -330,5 +330,8 @@
+     CHECK(offsetof(shvi_api, script_function_call) == offsetof(shvi_api, native_exists) + sizeof(void*));  // 1.6 follows
+     CHECK(offsetof(shvi_api, script_object_pin) == offsetof(shvi_api, script_function_call) + sizeof(void*));  // 1.7 follows
+-    CHECK(SHVI_ABI_MINOR >= 7 && sizeof(shvi_api) == offsetof(shvi_api, script_object_unpin) + sizeof(void*));
++    CHECK(offsetof(shvi_api, native_call_succeeded) == offsetof(shvi_api, script_object_unpin) + sizeof(void*));
++    CHECK(SHVI_ABI_MINOR >= 8 && sizeof(shvi_api) == offsetof(shvi_api, native_call_succeeded) + sizeof(void*));
++    a.size = offsetof(shvi_api, native_call_succeeded);
++    CHECK(!SHVI_API_HAS(&a, native_call_succeeded) && SHVI_API_HAS(&a, script_object_unpin));
+     {
+         shvi_api old{};

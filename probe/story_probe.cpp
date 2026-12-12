@@ -300,6 +300,7 @@ struct CloneSlot {
     Ref persChar{};
     std::string characterName = "Jason";
     std::uint32_t npcRelationship = 0;
+    std::uint32_t npcDefaultRelationship = 0;
     bool npcBlockedEvents = false;
     bool wasMoving = false;
     bool wasInVeh = false;
@@ -313,9 +314,6 @@ struct CloneSlot {
     std::uint64_t deadSinceMs = 0;
     std::uint64_t nextReviveAttemptMs = 0;
     std::uint64_t reviveGraceUntilMs = 0;
-    std::uint64_t removalDeadlineMs = 0;
-    std::uint64_t nextRemovalAttemptMs = 0;
-    bool removalFailed = false;
     std::uint64_t enteredVehAtMs = 0;
     std::uint64_t lastWalkTaskMs = 0;
     std::uint64_t lastVehActionMs = 0;
@@ -417,7 +415,7 @@ std::size_t g_demoTarget = 0; // Protagonist (0) or the selected clone.
 
 template <typename Clones>
 auto find_active_clone(Clones& clones, std::size_t slotId) {
-    return std::find_if(clones.begin(), clones.end(), [slotId](const CloneSlot& clone) {
+    return std::find_if(clones.begin(), clones.end(), [slotId](const auto& clone) {
         return clone.slotId == slotId;
     });
 }
@@ -920,38 +918,208 @@ bool is_owned_clone(Ref actor, Ref player) {
     return valid(actor) && !same(actor, player) && !same(actor, A::PLAYER_PED_ID()) && A::DOES_ENTITY_EXIST(actor);
 }
 
-bool delete_clone(Ref& actor) {
-    Ref ref = actor;
-    if (A::DOES_ENTITY_EXIST(ref)) {
-        A::DELETE_PED(shvi_p2u(&ref));
-        if (A::DOES_ENTITY_EXIST(actor)) return false;
+// Only the serialized script loop touches this queue. World enumeration can
+// still return a detached actor, including after a timeout.
+enum class Cleanup { Remove, Replace, Reset };
+struct Removal {
+    explicit Removal(const CloneSlot& c, Cleanup kind, std::uint64_t now)
+        : actor(c.actor), persChar(c.persChar), slotId(c.slotId), usesNpcAppearance(c.usesNpcAppearance),
+          npcRelationship(c.npcRelationship), npcDefaultRelationship(c.npcDefaultRelationship),
+          npcBlockedEvents(c.npcBlockedEvents), wasMoving(c.wasMoving), wasInVeh(c.wasInVeh),
+          wasAiming(c.wasAiming), action(kind) { start(now); }
+
+    Ref actor, persChar;
+    std::size_t slotId;
+    bool usesNpcAppearance;
+    std::uint32_t npcRelationship, npcDefaultRelationship;
+    bool npcBlockedEvents, wasMoving, wasInVeh, wasAiming;
+    std::uint64_t removalDeadlineMs = 0, nextRemovalAttemptMs = 0;
+    bool removalFailed = false;
+    Cleanup action = Cleanup::Remove;
+    std::uint64_t started = 0;
+    unsigned attempts = 0, contextMisses = 0, ownerMisses = 0, faults = 0;
+    bool prepared = false, claimTried = false, returned = false;
+    int mission = -1, owner = -1;
+    const char* reason = "queued";
+
+    void start(std::uint64_t now) {
+        started = nextRemovalAttemptMs = now;
+        mission = owner = -1;
+        removalDeadlineMs = now + 5000;
+        removalFailed = false;
+        attempts = contextMisses = ownerMisses = faults = 0;
+        reason = "queued";
     }
-    actor = {};
-    return true;
+};
+std::vector<Removal> removals;
+
+bool cleaning(std::size_t slot) {
+    return find_active_clone(removals, slot) != removals.end();
 }
 
-bool try_remove_clone(const CloneSlot& clone, Ref player, bool canClaim, bool canDespawn) {
-    Ref actor = clone.actor;
-    if (!valid(actor) || !A::DOES_ENTITY_EXIST(actor)) return true;
-    if (same(actor, player) || same(actor, A::PLAYER_PED_ID())) return false;
+bool detaching(Ref actor) {
+    return std::any_of(removals.begin(), removals.end(),
+        [actor](const Removal& r) { return same(actor, r.actor); });
+}
 
-    if (valid(clone.persChar)) {
-        if (!canDespawn || !same(A::_GET_PERSCHAR_PED_INDEX(clone.persChar), actor)) return false;
-        A::_FORCE_DESPAWN_PERSCHAR(clone.persChar);
-        return !A::DOES_ENTITY_EXIST(actor);
+struct RemovalSupport {
+    bool context, mission, owner, claim, despawn, release;
+    bool keep, tasks, secondary, relationship, defaultGroup, blocked, ambient;
+};
+
+void log_removal(const Removal& r, const char* event, std::uint64_t now) {
+    char line[448];
+    std::snprintf(line, sizeof(line),
+        "story_probe: cleanup %s P%zu actor=%llX:%llX type=%s action=%s elapsed=%llums attempts=%u "
+        "contextMisses=%u ownerMisses=%u dispatchErrors=%u mission=%d owner=%d claimTried=%d vehicle=%d moving=%d aiming=%d last=%s",
+        event, r.slotId + 2, r.actor.lo, r.actor.hi,
+        r.usesNpcAppearance ? "npc" : valid(r.persChar) ? "persistent" : "clone",
+        r.action == Cleanup::Replace ? "replace" : r.action == Cleanup::Reset ? "reset" : "remove",
+        now - r.started, r.attempts, r.contextMisses, r.ownerMisses, r.faults, r.mission, r.owner, r.claimTried,
+        r.wasInVeh, r.wasMoving, r.wasAiming, r.reason);
+    shvi::api()->log(line);
+}
+
+bool dispatched() {
+    return shvi::api()->native_call_succeeded() != 0;
+}
+
+// Compare the original two-cell identity even if a pointer-taking native
+// clears its argument. A timeout stops writes, never observation.
+bool poll_removal(Removal& r, Ref player, const RemovalSupport& cap, std::uint64_t now) {
+    const Ref actor = r.actor;
+    const auto ok = [&](const char* failure) {
+        if (dispatched()) return true;
+        ++r.faults;
+        r.reason = failure;
+        return false;
+    };
+    const auto gone = [&] {
+        const bool exists = A::DOES_ENTITY_EXIST(actor);
+        return ok("existence-query-failed") && !exists;
+    };
+    const auto released = [&] {
+        const bool mission = A::IS_ENTITY_A_MISSION_ENTITY(actor);
+        return ok("mission-query-failed") && !mission;
+    };
+    if (now >= r.removalDeadlineMs) r.removalFailed = true;
+    if (!valid(actor)) { r.reason = "invalid-ref"; return false; }
+    if (gone()) return true;
+    if (!dispatched()) return false;
+    const Ref current = A::PLAYER_PED_ID();
+    if (!ok("player-query-failed") || !valid(current) || same(actor, player) || same(actor, current)) {
+        r.reason = "protected-or-unknown-player";
+        return false;
     }
+    if (r.returned && cap.mission) {
+        if (released()) return true;
+        if (!dispatched()) return false;
+    }
+    if (r.removalFailed || now < r.nextRemovalAttemptMs) return false;
+    const bool persistent = valid(r.persChar);
+    if (persistent && (!cap.despawn || !A::_IS_PERSISTENT_CHARACTER_VALID(r.persChar) ||
+                       !same(A::_GET_PERSCHAR_PED_INDEX(r.persChar), actor))) {
+        r.reason = "persistent-unavailable-or-mismatch";
+        return false;
+    }
+    if (r.usesNpcAppearance && (!cap.release || !cap.mission)) {
+        r.reason = "return-unavailable";
+        return false;
+    }
+    if (!cap.context || !shvi::invoke<std::int32_t>(shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT"))) {
+        ++r.contextMisses;
+        r.reason = cap.context ? "waiting-context" : "missing-bridge";
+        if (cap.context) ok("context-query-failed");
+        return false;
+    }
+    r.mission = cap.mission ? int(A::IS_ENTITY_A_MISSION_ENTITY(actor)) : -1;
+    if (cap.mission && !ok("mission-query-failed")) return false;
+    r.owner = cap.owner ? int(A::DOES_ENTITY_BELONG_TO_THIS_SCRIPT(actor)) : -1;
+    if (cap.owner && !ok("owner-query-failed")) return false;
+    // A non-null mission context can belong to an unrelated script.
+    // Do not spend a retry window or mutate that script's mission ped.
+    if (!persistent && r.mission == 1 && r.owner != 1) {
+        ++r.ownerMisses;
+        r.reason = "waiting-mission-owner";
+        return false;
+    }
+    r.nextRemovalAttemptMs = now + 250;
+    if (!r.prepared) {
+        if (cap.keep) A::SET_PED_KEEP_TASK(actor, false);
+        if (cap.keep && !ok("prepare-keep-failed")) return false;
+        if (cap.tasks) A::CLEAR_PED_TASKS(actor, false, false);
+        if (cap.tasks && !ok("prepare-tasks-failed")) return false;
+        if (cap.secondary) A::CLEAR_PED_SECONDARY_TASK(actor);
+        if (cap.secondary && !ok("prepare-secondary-failed")) return false;
+        if (r.usesNpcAppearance) {
+            if (cap.relationship) A::SET_PED_RELATIONSHIP_GROUP_HASH(actor, r.npcRelationship);
+            if (cap.relationship && !ok("prepare-relationship-failed")) return false;
+            if (cap.defaultGroup) A::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(actor, r.npcDefaultRelationship);
+            if (cap.defaultGroup && !ok("prepare-defaultGroup-failed")) return false;
+            if (cap.blocked) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(actor, r.npcBlockedEvents);
+            if (cap.blocked && !ok("prepare-blocked-failed")) return false;
+            if (cap.ambient) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(actor, true);
+            if (cap.ambient && !ok("prepare-ambient-failed")) return false;
+        }
+        r.prepared = true;
+    }
+    // A missed context arms extra ticks in the core. Only back off
+    // after an actual request, never skip a newly eligible tick.
+    ++r.attempts;
+    r.nextRemovalAttemptMs = now + (r.attempts == 1 ? 250 : r.attempts == 2 ? 500 : 1000);
+    Ref copy = actor;
+    if (r.usesNpcAppearance) {
+        A::SET_ENTITY_AS_NO_LONGER_NEEDED(shvi_p2u(&copy));
+        if (!ok("return-dispatch-failed")) return false;
+        r.returned = true;
+        r.reason = "return-requested";
+        return gone() || (dispatched() && released());
+    }
+    if (persistent) {
+        A::_FORCE_DESPAWN_PERSCHAR(r.persChar);
+        if (!ok("despawn-dispatch-failed")) return false;
+        r.reason = "despawn-requested";
+    } else {
+        // Never transfer a mission entity from another script. Only claim
+        // a known, non-mission clone once after a direct attempt.
+        if (r.attempts > 1 && !r.claimTried && cap.claim && r.mission == 0 && r.owner == 0) {
+            r.claimTried = true;
+            A::SET_ENTITY_AS_MISSION_ENTITY(actor, true, false);
+            if (!ok("claim-dispatch-failed")) return false;
+        }
+        A::DELETE_PED(shvi_p2u(&copy));
+        if (!ok("delete-dispatch-failed")) return false;
+        r.reason = valid(copy) ? "delete-ref-kept" : "delete-ref-cleared";
+    }
+    return gone();
+}
 
-    const auto requestContext = shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT");
-    const bool canCheckContext = shvi::api()->native_exists(requestContext);
-    if (canCheckContext && !shvi::invoke<std::int32_t>(requestContext)) return false;
-
-    // Give the original owning script the first chance to delete the ped.
-    // A core without the context check can try DELETE_PED, which checks its
-    // caller internally, but cannot safely transfer mission ownership.
-    if (delete_clone(actor)) return true;
-    if (!canCheckContext || !canClaim) return false;
-    A::SET_ENTITY_AS_MISSION_ENTITY(actor, true, true);
-    return delete_clone(actor);
+// A replacement already has a live successor. Only explicit removal frees
+// preferences, and resetting queues a spawn after retiring the old identity.
+template<class FreeDevice, class Create>
+auto advance_cleanup(std::vector<Removal>::iterator it, Ref player, const RemovalSupport& cap,
+                     std::uint64_t now, FreeDevice freeDevice, Create create) {
+    const bool failed = it->removalFailed;
+    const auto attempts = it->attempts;
+    if (poll_removal(*it, player, cap, now)) {
+        log_removal(*it, "confirmed", now);
+        const auto slot = it->slotId;
+        const auto action = it->action;
+        const auto next = removals.erase(it);
+        if (action == Cleanup::Remove) {
+            freeDevice(slot);
+            shvi::api()->log("story_probe: clone removal confirmed");
+        } else if (action == Cleanup::Reset && !create(slot)) {
+            shvi::api()->log("story_probe: reset failed to queue default appearance");
+        }
+        return next;
+    }
+    if (it->attempts != attempts) log_removal(*it, "attempt", now);
+    if (!failed && it->removalFailed) {
+        log_removal(*it, "timeout", now);
+        set_status("Actor cleanup timed out - retry in player menu");
+    }
+    return std::next(it);
 }
 
 Ref find_nearest_vehicle(Vec3 pos, float maxDist) {
@@ -1654,7 +1822,7 @@ void cycle_clone_weapon(CloneSlot& c, bool hasGiveCollection,
 
 bool is_live_clone_target(Ref ped, const std::vector<CloneSlot>& clones) {
     return valid(ped) && std::any_of(clones.begin(), clones.end(), [ped](const CloneSlot& clone) {
-        return same(ped, clone.actor) && !clone.removalDeadlineMs;
+        return same(ped, clone.actor) && !detaching(ped);
     });
 }
 
@@ -1694,10 +1862,10 @@ struct PlayerAimPose {
 
 bool is_combat_candidate(Ref target, Ref self, Ref player, const std::vector<CloneSlot>& clones,
                          bool friendlyFireEnabled, bool humansOnly) {
-    if (!valid(target) || same(target, self)) return false;
+    if (!valid(target) || same(target, self) || detaching(target)) return false;
     if (same(target, player) && !friendlyFireEnabled) return false;
     for (const auto& clone : clones) {
-        if (same(target, clone.actor) && (!friendlyFireEnabled || clone.removalDeadlineMs)) return false;
+        if (same(target, clone.actor) && !friendlyFireEnabled) return false;
     }
     return A::DOES_ENTITY_EXIST(target) && (!humansOnly || A::IS_PED_HUMAN(target));
 }
@@ -2211,7 +2379,7 @@ struct PlayerIndicators {
         std::array<Slot, 4> active{};
         for (std::size_t i = 0; i < clones.size(); ++i) {
             const auto& c = clones[i];
-            if (c.slotId >= 3 || c.removalDeadlineMs || !valid(c.actor) || !A::DOES_ENTITY_EXIST(c.actor)) continue;
+            if (c.slotId >= 3 || detaching(c.actor) || !valid(c.actor) || !A::DOES_ENTITY_EXIST(c.actor)) continue;
             active[c.slotId + 1] = {c.actor, i < vehicles.size() && vehicles[i]};
             active[0] = {player, inVehicle};
         }
@@ -2354,7 +2522,7 @@ struct RespawnRecovery {
 };
 
 bool auto_revive_due(const CloneSlot& corpse, bool enabled, std::uint64_t now) {
-    return enabled && !corpse.removalDeadlineMs && !corpse.removalFailed &&
+    return enabled && !detaching(corpse.actor) &&
         now >= corpse.deadSinceMs + kAutoReviveDelayMs && now >= corpse.nextReviveAttemptMs;
 }
 
@@ -2449,6 +2617,24 @@ struct PassengerEntry {
     }
 };
 
+// Discard per-session input and targeting state even when the game needs
+// more time to remove the last entity. Preserve a user-selected solo camera.
+void restore_solo(Ref player, bool clearTasks, PlayerAimPose& pose, ProtagonistCombatState& combat,
+                  PassengerEntry& passenger, CoopCamera& camera, PlayerIndicators& indicators,
+                  shvi::ui::DrawList& reticles) {
+    passenger.redirect(false);
+    passenger.take_request();
+    passenger.nearest = {};
+    passenger.checkAgainMs = 0;
+    pose.update(false);
+    if (combat.wasAiming && clearTasks) A::CLEAR_PED_TASKS(player, false, false);
+    combat = {};
+    indicators = {};
+    reticles.clear();
+    if (g_demoTarget) set_demo_target(0);
+    camera.update_clone_session(true, false);
+}
+
 bool vehicle_button_down(InputDevice device, const XInputState pads[4],
                          const WinMmPadInfo winmm[kMaxWinMmPads]) {
     if (device == InputDevice::Pad0) return (pads[0].Gamepad.wButtons & kXInputY) != 0;
@@ -2539,7 +2725,7 @@ void run(void*) {
     bool autoReviveClones = coop_setting_is(coopIni, "clone_revive", "auto");
     set_status("Waiting for Story Mode...");
 
-    const auto has = [api](const char* name) { return api->native_exists(shvi_engine_hash(name)); };
+    const auto has = [api](const char* name) { return api->native_exists(shvi_engine_hash(name)) != 0; };
     const bool healthAvailable = has("GET_ENTITY_HEALTH") && has("GET_ENTITY_MAX_HEALTH");
     const bool menuAvailable = !g_overlayDisabled && has("UI_DRAW_RECT") && has("UI_DRAW_TEXT");
     const bool hasOverlayStatus = has("VI_COOP_OVERLAY_READY");
@@ -2629,7 +2815,6 @@ void run(void*) {
     const bool hasAmbientAnims  = has("SET_PED_CAN_PLAY_AMBIENT_ANIMS");
     const bool hasSecondaryTask = has("CLEAR_PED_SECONDARY_TASK");
     const bool hasGetBlockAI    = has("_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS");
-    const bool hasSetCollision  = has("SET_ENTITY_COLLISION");
     const bool hasGiveWpnCol    = has("_GIVE_WEAPON_COLLECTION_TO_PED");
     const bool hasHasWeapon     = has("HAS_PED_GOT_WEAPON");
     const bool hasSetWeapon     = has("SET_CURRENT_PED_WEAPON");
@@ -2707,7 +2892,11 @@ void run(void*) {
     auto lock_clone_ai = [&](Ref ped, Ref curPlayer, bool ambientPed = false) {
         // Disconnect borrowed city NPCs from the ambient population/traffic AI so they never
         // wander off, drive away on their own, or bail out of the protagonist's vehicle.
-        if (ambientPed && hasSetMission) A::SET_ENTITY_AS_MISSION_ENTITY(ped, true, true);
+        if (ambientPed && hasSetMission && hasMissionCheck && !A::IS_ENTITY_A_MISSION_ENTITY(ped) &&
+            dispatched() && has("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT") &&
+            shvi::invoke<std::int32_t>(shvi_engine_hash("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT"))) {
+            A::SET_ENTITY_AS_MISSION_ENTITY(ped, true, false);
+        }
         if (hasBlockAI) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, true);
         if (hasKeepTask) A::SET_PED_KEEP_TASK(ped, true);
         if (hasAmbientAnims) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(ped, false);
@@ -2722,49 +2911,12 @@ void run(void*) {
         if (hasSecondaryTask) A::CLEAR_PED_SECONDARY_TASK(ped);
     };
 
-    std::vector<Ref> retiredActors;
-    const auto release_actor = [&](const CloneSlot& clone, bool replacing) {
-        Ref actor = clone.actor;
-        if (valid(clone.persChar)) {
-            damageRules.Release(actor);
-            if (A::DOES_ENTITY_EXIST(actor) && !same(actor, A::PLAYER_PED_ID())) {
-                if (hasClearTask) A::CLEAR_PED_TASKS(actor, true, true);
-                if (hasDespawnPers) A::_FORCE_DESPAWN_PERSCHAR(clone.persChar);
-            }
-            return true;
-        }
-        if (clone.usesNpcAppearance) {
-            damageRules.Release(actor);
-            if (A::DOES_ENTITY_EXIST(actor)) {
-                if (hasGetRelGroup && hasSetRelGroup) {
-                    A::SET_PED_RELATIONSHIP_GROUP_HASH(actor, clone.npcRelationship);
-                }
-                if (hasSetRelDef && clone.npcRelationship != 0) {
-                    A::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(actor, clone.npcRelationship);
-                }
-                if (hasKeepTask) A::SET_PED_KEEP_TASK(actor, false);
-                if (hasBlockAI) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(actor, clone.npcBlockedEvents);
-                if (hasAmbientAnims) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(actor, true);
-                if (hasClearTask) A::CLEAR_PED_TASKS(actor, true, true);
-                if (hasNoLongerNeed) A::SET_ENTITY_AS_NO_LONGER_NEEDED(shvi_p2u(&actor));
-            }
-            retiredActors.push_back(actor);
-            return true;
-        }
-        if (delete_clone(actor)) {
-            damageRules.Release(clone.actor);
-            return true;
-        }
-        if (!replacing) return false;
-
-        // A failed deletion can leave a live entity in the world pool.
-        damageRules.Release(actor);
-        if (hasClearTask) A::CLEAR_PED_TASKS(actor, true, true);
-        if (hasSetVisible) A::SET_ENTITY_VISIBLE(actor, false);
-        if (hasSetCollision) A::SET_ENTITY_COLLISION(actor, false, false, false);
-        retiredActors.push_back(actor);
-        return true;
-    };
+    const bool hasDefaultGroup = has("GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH");
+    const RemovalSupport cleanupSupport{
+        has("VI_COOP_REQUEST_PED_REMOVAL_CONTEXT"), hasMissionCheck, has("DOES_ENTITY_BELONG_TO_THIS_SCRIPT"),
+        hasSetMission, hasDespawnPers && hasPersChar, hasNoLongerNeed, hasKeepTask, hasClearTask,
+        hasSecondaryTask, hasGetRelGroup && hasSetRelGroup, hasDefaultGroup && hasSetRelDef,
+        hasGetBlockAI && hasBlockAI, hasAmbientAnims};
 
     Ref player{};
     while (!valid(player = A::PLAYER_PED_ID()) || !A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX()) ||
@@ -2829,7 +2981,7 @@ void run(void*) {
         });
     };
     const auto request_create = [&](std::size_t slotId) {
-        if (slotId >= kMaxClones || find_active_clone(clones, slotId) != clones.end() ||
+        if (slotId >= kMaxClones || cleaning(slotId) || find_active_clone(clones, slotId) != clones.end() ||
             find_active_clone(corpses, slotId) != corpses.end() ||
             find_pending_clone(slotId) != pendingSpawns.end()) return false;
         PendingSpawn spawn{};
@@ -2891,7 +3043,7 @@ void run(void*) {
 
     const auto is_already_tracked = [&](Ref ped) {
         const auto matches = [ped](const CloneSlot& c) { return same(c.actor, ped); };
-        return std::any_of(clones.begin(), clones.end(), matches) ||
+        return detaching(ped) || std::any_of(clones.begin(), clones.end(), matches) ||
             std::any_of(corpses.begin(), corpses.end(), matches);
     };
 
@@ -2901,7 +3053,7 @@ void run(void*) {
                                                         : "story_probe: Ctrl+6 ready (keyboard polling)");
 
     while (true) {
-        api->script_wait((!pendingSpawns.empty() || !clones.empty() || (autoReviveClones && !corpses.empty()) ||
+        api->script_wait((!removals.empty() || !pendingSpawns.empty() || !clones.empty() || (autoReviveClones && !corpses.empty()) ||
                           coopCam.active || menu.IsOpen()) ? 0 : 30);
 
         std::uint64_t tNow = now_ms();
@@ -2913,7 +3065,7 @@ void run(void*) {
         player = A::PLAYER_PED_ID();
         const bool playing = valid(player) && A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX());
         auto step = RespawnRecovery::Step::Normal;
-        if (!clones.empty() || !corpses.empty() || coopCam.selected) {
+        if (!removals.empty() || !clones.empty() || !corpses.empty() || coopCam.selected) {
             const bool available = playing && (!hasScreenFade || A::IS_SCREEN_FADED_IN()) &&
                 !ped_is_dead(player, hasIsDead, hasPedDead) &&
                 (!hasBeingArrested || !A::IS_PED_BEING_ARRESTED(player));
@@ -2962,7 +3114,11 @@ void run(void*) {
         }
         if (previousBodies != corpses.size()) {
             if (clones.empty()) damageRules.ApplyProtagonist({}, 0, friendlyFireEnabled);
-            coopCam.update_clone_session(hadLiveClones, !clones.empty());
+            if (hadLiveClones && clones.empty()) {
+                release_protected_drivers();
+                pendingTeamWeaponSyncAtMs = 0;
+                restore_solo(player, hasClearTask, playerPose, protCombat, passengerEntry, coopCam, indicators, reticles);
+            }
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
         }
 
@@ -3043,12 +3199,8 @@ void run(void*) {
             if (changed) update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
         }
 
-        const auto erase_clone = [&](std::vector<CloneSlot>& slots, std::vector<CloneSlot>::iterator selected,
-                                     bool releaseDevice) {
-            const auto slot = selected->slotId;
-            const bool hadClones = !clones.empty();
-            if (g_demoTarget == slot + 1) set_demo_target(0);
-            if (releaseDevice && !slotPreferences[slot].autoAssignDevice) {
+        const auto free_device = [&](std::size_t slot) {
+            if (!slotPreferences[slot].autoAssignDevice) {
                 const auto freedDevice = slotPreferences[slot].device;
                 slotPreferences[slot] = {};
                 // Releasing an earlier controller must not reroute an active protagonist.
@@ -3061,77 +3213,91 @@ void run(void*) {
                     api->log("story_probe: could not save the freed clone device");
                 }
             }
-            if (releaseDevice) api->log("story_probe: clone removal confirmed");
-            damageRules.Release(selected->actor);
+        };
+        const auto detach = [&](const CloneSlot& c) {
+            damageRules.Release(c.actor);
+            if (same(protCombat.aimLock, c.actor)) protCombat.aimLock = {};
+            for (auto& ally : clones) {
+                if (same(ally.lastAimLock, c.actor)) ally.lastAimLock = {};
+            }
+            if (appearanceRequest && same(appearanceRequest->recipient, c.actor)) appearanceRequest.reset();
+            for (auto it = protectedDrivers.begin(); it != protectedDrivers.end();) {
+                if (!same(it->driver, c.actor)) { ++it; continue; }
+                restore_vehicle_lock(*it);
+                it = protectedDrivers.erase(it);
+            }
+            indicators = {};
+            reticles.clear();
+            loggedPlayers = -1;
+        };
+        const auto erase_clone = [&](std::vector<CloneSlot>& slots, auto selected) {
+            const bool hadClones = !clones.empty();
+            if (g_demoTarget == selected->slotId + 1) set_demo_target(0);
+            detach(*selected);
             const auto next = slots.erase(selected);
-            if (clones.empty()) damageRules.ApplyProtagonist({}, 0, friendlyFireEnabled);
-            coopCam.update_clone_session(hadClones, !clones.empty());
+            if (hadClones && clones.empty()) {
+                damageRules.ApplyProtagonist({}, 0, friendlyFireEnabled);
+                pendingTeamWeaponSyncAtMs = 0;
+                release_protected_drivers();
+                restore_solo(player, hasClearTask, playerPose, protCombat, passengerEntry, coopCam, indicators, reticles);
+            }
+            update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
             return next;
         };
 
-        constexpr std::uint64_t kRemovalRetryMs = 100;
-        constexpr std::uint64_t kRemovalTimeoutMs = 5000;
-        bool pruned = false;
-        bool removalTimedOut = false;
+        const auto process_removal = [&](auto it) {
+            return advance_cleanup(it, player, cleanupSupport, tNow, free_device, request_create);
+        };
+        for (auto it = removals.begin(); it != removals.end();) it = process_removal(it);
         for (auto* slots : {&clones, &corpses}) {
             for (auto it = slots->begin(); it != slots->end();) {
-                if (!is_owned_clone(it->actor, player)) {
-                    const bool removed = (it->removalDeadlineMs || it->removalFailed) && !A::DOES_ENTITY_EXIST(it->actor);
-                    it = erase_clone(*slots, it, removed);
-                    pruned = true;
-                    continue;
-                }
-                if (it->removalDeadlineMs && tNow >= it->nextRemovalAttemptMs) {
-                    if (try_remove_clone(*it, player, hasSetMission, hasDespawnPers)) {
-                        it = erase_clone(*slots, it, true);
-                        pruned = true;
-                        continue;
-                    }
-                    if (tNow >= it->removalDeadlineMs) {
-                        it->removalDeadlineMs = 0;
-                        it->removalFailed = true;
-                        removalTimedOut = true;
-                    } else {
-                        it->nextRemovalAttemptMs = tNow + kRemovalRetryMs;
-                    }
-                }
-                ++it;
+                if (same(it->actor, player) || (!A::DOES_ENTITY_EXIST(it->actor) && dispatched()))
+                    it = erase_clone(*slots, it);
+                else ++it;
             }
         }
         if (g_demoTarget && (!has_main_device() ||
             find_active_clone(clones, g_demoTarget - 1) == clones.end())) {
             set_demo_target(0);
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
-        } else if (pruned) {
-            update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
-        }
-        if (removalTimedOut) {
-            api->log("story_probe: timed out waiting for a clone to be deleted");
-            set_status("The game could not remove that player");
         }
 
-        const auto request_remove = [&](std::size_t slotId) {
+        const auto begin_cleanup = [&](const CloneSlot& c, Cleanup action) {
+            removals.emplace_back(c, action, tNow);
+            log_removal(removals.back(), "start", tNow);
+        };
+        const auto replace_actor = [&](CloneSlot& current, CloneSlot replacement) {
+            begin_cleanup(current, Cleanup::Replace);
+            detach(current);
+            current = std::move(replacement);
+            process_removal(std::prev(removals.end()));
+        };
+        const auto request_remove = [&](std::size_t slotId, Cleanup action = Cleanup::Remove) {
+            const auto pending = find_active_clone(removals, slotId);
+            if (pending != removals.end()) {
+                if (pending->removalFailed) {
+                    pending->start(tNow);
+                    log_removal(*pending, "retry", tNow);
+                    process_removal(pending);
+                }
+                return;
+            }
             auto* slots = &clones;
             auto selected = find_active_clone(*slots, slotId);
             if (selected == slots->end()) {
                 slots = &corpses;
                 selected = find_active_clone(*slots, slotId);
             }
-            if (selected == slots->end() || selected->removalDeadlineMs) return;
-            selected->removalFailed = false;
-            if (!try_remove_clone(*selected, player, hasSetMission, hasDespawnPers)) {
-                selected->removalDeadlineMs = tNow + kRemovalTimeoutMs;
-                selected->nextRemovalAttemptMs = tNow + kRemovalRetryMs;
-                set_status("Removing player...");
-                return;
-            }
-            erase_clone(*slots, selected, true);
-            update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
+            if (selected == slots->end()) return;
+            begin_cleanup(*selected, action);
+            erase_clone(*slots, selected);
+            process_removal(std::prev(removals.end()));
+            if (cleaning(slotId)) set_status("Removing player...");
         };
 
         const auto revive_clone = [&](std::size_t slotId, bool automatic) {
             const auto selected = find_active_clone(corpses, slotId);
-            if (selected == corpses.end() || selected->removalDeadlineMs ||
+            if (selected == corpses.end() || detaching(selected->actor) ||
                 !A::DOES_ENTITY_EXIST(selected->actor)) return;
             if (tNow < recovery.reviveAt || ped_is_dead(player, hasIsDead, hasPedDead) ||
                 (hasBeingArrested && A::IS_PED_BEING_ARRESTED(player) != 0) ||
@@ -3157,7 +3323,6 @@ void run(void*) {
             lock_clone_ai(c.actor, player, c.usesNpcAppearance);
             c.deadSinceMs = 0;
             c.nextReviveAttemptMs = 0;
-            c.removalFailed = false;
             c.reviveGraceUntilMs = tNow + 1000;
             c.device = InputDevice::None;
             c.wasMoving = false;
@@ -3298,12 +3463,15 @@ void run(void*) {
                     auto& row = view.clones[slot];
                     const auto actor = find_active_clone(clones, slot);
                     const auto corpse = find_active_clone(corpses, slot);
-                    if (actor != clones.end()) {
-                        row.state = actor->removalDeadlineMs ? coop_menu::SlotState::Removing : coop_menu::SlotState::Active;
-                        row.removalFailed = actor->removalFailed;
+                    const auto pending = find_active_clone(removals, slot);
+                    if (pending != removals.end()) {
+                        row.state = coop_menu::SlotState::Removing;
+                        row.removalFailed = pending->removalFailed;
+                        row.retiringAppearance = pending->action == Cleanup::Replace;
+                    } else if (actor != clones.end()) {
+                        row.state = coop_menu::SlotState::Active;
                     } else if (corpse != corpses.end()) {
-                        row.state = corpse->removalDeadlineMs ? coop_menu::SlotState::Removing : coop_menu::SlotState::Dead;
-                        row.removalFailed = corpse->removalFailed;
+                        row.state = coop_menu::SlotState::Dead;
                     } else if (find_pending_clone(slot) != pendingSpawns.end()) {
                         row.state = coop_menu::SlotState::Creating;
                     } else if (spawnFailed[slot]) {
@@ -3343,13 +3511,17 @@ void run(void*) {
                     case coop_menu::Operation::Create:
                         if (request_create(command->slot)) set_status((std::string("Creating ") + coop_menu::slot_tag(command->slot) + "...").c_str());
                         break;
+                    case coop_menu::Operation::RetryCleanup:
+                        if (cleaning(command->slot)) request_remove(command->slot);
+                        break;
                     case coop_menu::Operation::Remove:
-                        request_remove(command->slot);
+                        if (!cleaning(command->slot)) request_remove(command->slot);
                         break;
                     case coop_menu::Operation::Revive:
                         revive_clone(command->slot, false);
                         break;
                     case coop_menu::Operation::Assign: {
+                        if (cleaning(command->slot)) break;
                         const bool automatic = command->device == -1;
                         const auto device = automatic ? InputDevice::None : static_cast<InputDevice>(command->device);
                         if (!can_assign(command->slot, device)) break;
@@ -3512,22 +3684,16 @@ void run(void*) {
                         break;
                     case coop_menu::Operation::SetCloneCharacter: {
                         const auto actor = find_active_clone(clones, command->slot);
-                        if (actor == clones.end() || actor->removalDeadlineMs) break;
+                        if (actor == clones.end() || cleaning(command->slot)) break;
                         if (command->hash == 0u) {
                             if (!valid(actor->persChar) && !actor->usesNpcAppearance) {
                                 set_status("Already using default Jason player");
                                 break;
                             }
-                            if (release_actor(*actor, false)) {
-                                erase_clone(clones, actor, false);
-                                request_create(command->slot);
-                                set_status("Resetting player to Jason...");
-                            } else {
-                                set_status("The game could not remove that player");
-                            }
+                            request_remove(command->slot, Cleanup::Reset);
                             break;
                         }
-                        if (!hasPersChar) {
+                        if (!hasPersChar || !hasDespawnPers) {
                             set_status("Story characters unavailable in this build");
                             break;
                         }
@@ -3540,6 +3706,11 @@ void run(void*) {
                         const Ref pc = resolve_perschar(command->hash);
                         if (!valid(pc)) {
                             set_status("Character is not registered at this story point");
+                            break;
+                        }
+                        const Ref existing = A::_GET_PERSCHAR_PED_INDEX(pc);
+                        if (!dispatched() || (valid(existing) && (A::DOES_ENTITY_EXIST(existing) || !dispatched()))) {
+                            set_status("Story character already present");
                             break;
                         }
                         A::_FORCE_SPAWN_PERSCHAR(pc);
@@ -3574,8 +3745,7 @@ void run(void*) {
                         A::SET_ENTITY_COORDS(ped, pos, false, false, false, false, -1.0f);
                         if (hasStand) A::TASK_STAND_STILL(ped, -1);
                         arm_clone(replacement, hasGiveWpnCol);
-                        release_actor(*actor, true);
-                        *actor = replacement;
+                        replace_actor(*actor, std::move(replacement));
                         char msg[128];
                         std::snprintf(msg, sizeof(msg), "%s is now %s", coop_menu::slot_tag(command->slot), chosenName.c_str());
                         set_status(msg);
@@ -3698,9 +3868,11 @@ void run(void*) {
 
         const auto can_use_skin = [&](Ref npc) {
             return is_owned_clone(npc, player) && !is_already_tracked(npc) &&
-                std::none_of(retiredActors.begin(), retiredActors.end(), [npc](Ref retired) { return same(npc, retired); }) &&
+                hasNoLongerNeed && hasMissionCheck && cleanupSupport.context && cleanupSupport.owner &&
+                (!hasSetRelGroup || hasGetRelGroup) && (!hasSetRelDef || hasDefaultGroup) &&
+                (!hasBlockAI || hasGetBlockAI) &&
                 (!hasHumanPed || A::IS_PED_HUMAN(npc)) &&
-                (!hasMissionCheck || !A::IS_ENTITY_A_MISSION_ENTITY(npc)) &&
+                !A::IS_ENTITY_A_MISSION_ENTITY(npc) && dispatched() &&
                 (!hasIsDead || !A::IS_ENTITY_DEAD(npc)) &&
                 (!hasInVeh || !A::IS_PED_IN_ANY_VEHICLE(npc, false, false, true));
         };
@@ -3784,7 +3956,7 @@ void run(void*) {
                 continue;
             }
             auto& clone = *selected;
-            if (clone.removalDeadlineMs) {
+            if (cleaning(idx)) {
                 if (fromMenu) appearanceRequest.reset();
                 continue;
             }
@@ -3827,7 +3999,20 @@ void run(void*) {
             replacement.slotId = clone.slotId;
             replacement.usesNpcAppearance = true;
             replacement.npcRelationship = hasGetRelGroup ? A::GET_PED_RELATIONSHIP_GROUP_HASH(npc) : 0;
+            if (hasGetRelGroup && !dispatched()) {
+                appearance_feedback("Could not save NPC relationship");
+                continue;
+            }
+            replacement.npcDefaultRelationship = hasDefaultGroup ? A::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(npc) : 0;
+            if (hasDefaultGroup && !dispatched()) {
+                appearance_feedback("Could not save NPC default relationship");
+                continue;
+            }
             replacement.npcBlockedEvents = hasGetBlockAI && A::_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS(npc);
+            if (hasGetBlockAI && !dispatched()) {
+                appearance_feedback("Could not save NPC behavior");
+                continue;
+            }
             replacement.device = clone.device;
             replacement.extraWeapons = clone.extraWeapons;
             replacement.lastEquippedWeapon = clone.lastEquippedWeapon;
@@ -3837,8 +4022,7 @@ void run(void*) {
             A::SET_ENTITY_COORDS(npc, position, false, false, false, false, -1.0f);
             if (hasStand) A::TASK_STAND_STILL(npc, -1);
             arm_clone(replacement, hasGiveWpnCol);
-            release_actor(clone, true);
-            clone = replacement;
+            replace_actor(clone, std::move(replacement));
             char msg[160];
             std::snprintf(msg, sizeof(msg), "story_probe: %s took exact NPC %llX:%llX (%s)",
                           coop_menu::slot_tag(idx), static_cast<unsigned long long>(npc.lo), static_cast<unsigned long long>(npc.hi),
@@ -3880,7 +4064,11 @@ void run(void*) {
         }
 
         if (g_reqDelete.exchange(false)) {
-            if (clones.empty()) {
+            const auto failed = std::find_if(removals.begin(), removals.end(),
+                [](const Removal& r) { return r.removalFailed; });
+            if (failed != removals.end()) {
+                request_remove(failed->slotId);
+            } else if (clones.empty()) {
                 set_status("No active player to remove");
             } else {
                 const auto last = std::max_element(clones.begin(), clones.end(),
@@ -3997,7 +4185,7 @@ void run(void*) {
             } else {
                 for (int i = 0; i < static_cast<int>(clones.size()); ++i) {
                     auto& c = clones[i];
-                    if (c.removalDeadlineMs || !is_owned_clone(c.actor, player)) continue;
+                    if (!is_owned_clone(c.actor, player)) continue;
                     Vec3 target = spot_near_player(player, hasForward, static_cast<int>(c.slotId));
                     if (finite(target)) {
                         if (hasClearTask) A::CLEAR_PED_TASKS(c.actor, true, true);
@@ -5072,7 +5260,8 @@ void run(void*) {
 } // namespace
 
 extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
-    if (!shvi_api_compatible(api) || !SHVI_API_HAS(api, native_exists) || !api->native_exists)
+    if (!shvi_api_compatible(api) || !api->native_exists ||
+        !SHVI_API_HAS(api, native_call_succeeded) || !api->native_call_succeeded)
         return SHVI_E_ABI_MISMATCH;
     shvi::api() = api;
     const char* demo = std::getenv("LARP_COOP_DEMO");
@@ -5080,7 +5269,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (SHVI_API_HAS(api, keyboard_register) && api->keyboard_register) {
         g_keyboardRegistered = api->keyboard_register(&on_key, nullptr) == SHVI_OK;
     }
-    api->log("story_probe: loaded (protected drivers, exact NPC appearance with actor handback and persistent dynamic camera)");
+    api->log("story_probe: loaded (actor lifecycle, co-op ABI 1.8)");
     if (g_demoEnabled) api->log("story_probe: main input transfer enabled for testing");
     return api->script_register(SHVI_THIS_MODULE, run, nullptr);
 }

@@ -10,6 +10,23 @@ The [v1.0.0 download](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.0.0
 
 See the [project license](LICENSE) and [third-party licenses and credits](THIRD_PARTY_NOTICES.md).
 
+### Actor lifecycle development build
+
+Build `shvi_core.dll` and `story_probe.asi` together from the current patch. The co-op SDK appends `native_call_succeeded` to the API table (ABI 1.8). This reports dispatch status on the calling thread immediately after a native. An entity query that failed to run cannot confirm removal. Historical ABI 1.7 cores cannot load this plugin. The historical binary hashes below do not describe this development build.
+
+Run these checks from a Developer PowerShell at the checkout root after compiling the patched core. Use the same SDK and trainer include paths for the plugin and the regression runner.
+
+```powershell
+cmake --build "$work/core" --config Release --target shvi_tests shvi_trainer_tests shvi_overlay_warp
+if ($LASTEXITCODE) { throw 'Test build failed' }
+ctest --test-dir "$work/core" -C Release -R '^(shvi_tests|trainer_logic|overlay_warp_.*)$' --output-on-failure
+if ($LASTEXITCODE) { throw 'Core or WARP tests failed' }
+cl /nologo /EHsc /O2 /std:c++17 /MD /I "$work/source/scripthook-vi/sdk/include" /I "$work/source/scripthook-vi/samples/trainer" /Fe"$work/coop_regression.exe" /Fo"$work/" probe/build/coop_regression.cpp probe/build/bridge_regression.cpp probe/coop_input_bridge.cpp user32.lib
+if ($LASTEXITCODE) { throw 'Co-op test build failed' }
+& "$work/coop_regression.exe"
+if ($LASTEXITCODE) { throw 'Co-op tests failed' }
+```
+
 ## Requirements
 
 - Windows x64 and Git. Use a Visual Studio Developer PowerShell with Desktop development with C++ installed, including MSVC and MASM. The checked toolset is VS 2022 v143, MSVC `19.42.34435` (toolset directory `14.42.34433`), Windows SDK `10.0.22621.0`, and CMake `3.29.5`. CMake `3.24` is the declared minimum.
