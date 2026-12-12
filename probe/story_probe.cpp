@@ -1757,35 +1757,9 @@ std::vector<Ref> combat_candidates(Ref player, const std::vector<CloneSlot>& clo
     return peds;
 }
 
-// A deliberate direction towards a teammate should not require cycling through a crowd.
-Ref aligned_teammate(Ref self, Vec3 pos, float dx, float dy, float range, Ref player,
-                     const std::vector<CloneSlot>& clones, bool hasIsDead) {
-    Ref best{};
-    float bestScore = 1e9f;
-    const auto consider = [&](Ref target) {
-        if (!is_combat_candidate(target, self, player, clones, true, false) ||
-            (hasIsDead && A::IS_ENTITY_DEAD(target))) return;
-        const Vec3 tp = A::GET_ENTITY_COORDS(target, true);
-        const float x = tp.x - pos.x, y = tp.y - pos.y;
-        const float d = std::hypot(x, y);
-        if (d < 0.4f || d > range || !finite(tp)) return;
-        const float dot = (x * dx + y * dy) / d;
-        if (dot < 0.927f) return; // about 22 degrees either side of the aim direction
-        const float score = (1.0f - dot) * 250.0f + d;
-        if (score < bestScore) { best = target; bestScore = score; }
-    };
-    consider(player);
-    for (const auto& clone : clones) consider(clone.actor);
-    return best;
-}
-
 Ref find_combat_target(Ref self, Vec3 selfPos, float aimDx, float aimDy, float maxRange,
                        Ref player, const std::vector<CloneSlot>& clones, bool hasIsDead,
                        bool friendlyFireEnabled, Ref excludeTarget = {}, bool humansOnly = true) {
-    if (friendlyFireEnabled && !valid(excludeTarget)) {
-        const Ref ally = aligned_teammate(self, selfPos, aimDx, aimDy, maxRange, player, clones, hasIsDead);
-        if (valid(ally)) return ally;
-    }
     Ref best{};
     float bestScore = 1e9f;
     for (const Ref p : combat_candidates(player, clones, friendlyFireEnabled)) {
@@ -1840,14 +1814,6 @@ Ref switch_aim_target_directional(Ref currentLock, int dir, Ref self, Vec3 selfP
     }
     const int count = static_cast<int>(candidates.size());
     if (curIdx < 0) return candidates[0].second;
-    // From a civilian, offer the next teammate on the requested side first.
-    // Once on a teammate, normal cycling keeps NPCs reachable.
-    if (dir != 0 && friendlyFireEnabled && !team_aim(currentLock, player, clones, true)) {
-        for (int i = curIdx + dir; i >= 0 && i < count; i += dir) {
-            const Ref candidate = candidates[i].second;
-            if (team_aim(candidate, player, clones, true)) return candidate;
-        }
-    }
     const int nextIdx = ((curIdx + (dir >= 0 ? 1 : -1)) % count + count) % count;
     return candidates[static_cast<std::size_t>(nextIdx)].second;
 }
@@ -1880,13 +1846,6 @@ Ref update_aim_lock(Ref& currentLock, bool& stickHeld, Ref self, Vec3 selfPos,
     }
     // Allow flicking the right stick left/right to switch to another target
     if (flick) {
-        if (friendlyFireEnabled) {
-            const Ref ally = aligned_teammate(self, selfPos, outAimDx, outAimDy, maxRange, player, clones, hasIsDead);
-            if (valid(ally)) {
-                currentLock = ally;
-                return currentLock;
-            }
-        }
         const Ref switched = std::fabs(stickRight) >= 0.55f
             ? switch_aim_target_directional(currentLock, stickRight >= 0.0f ? 1 : -1,
                                             self, selfPos, camRx, camRy, maxRange, player, clones,
@@ -1900,7 +1859,48 @@ Ref update_aim_lock(Ref& currentLock, bool& stickHeld, Ref self, Vec3 selfPos,
     return currentLock;
 }
 
-Vec3 target_aim_point(Ref target, bool hasHumanPed) {
+// Share one pose sample across shooters, tasks and reticles. Never retain a
+// skeleton index across ticks: borrowing an appearance can change the rig.
+struct TeamAimFrame {
+    bool bones;
+    struct Sample { Ref actor; Vec3 point; };
+    std::array<Sample, kMaxClones + 1> samples{};
+    std::size_t count = 0;
+
+    Vec3 resolve(Ref target) {
+        for (std::size_t i = 0; i < count; ++i)
+            if (same(samples[i].actor, target)) return samples[i].point;
+        const Vec3 base = A::GET_ENTITY_COORDS(target, true);
+        if (!finite(base)) return base;
+        Vec3 point{base.x, base.y, base.z + 0.25f};
+        if (bones) {
+            static const auto spine = static_cast<std::int32_t>(joaat("skel_spine2"));
+            static const auto head = static_cast<std::int32_t>(joaat("skel_head"));
+            for (auto name : {spine, head}) {
+                const auto index = A::GET_ENTITY_BONE_INDEX_BY_NAME(target, name);
+                if (index < 0) continue;
+                const Vec3 p = A::GET_WORLD_POSITION_OF_ENTITY_BONE(target, index);
+                if (!finite(p) || dist_sq(p, base) >= 4.0f ||
+                    (p.x == 0 && p.y == 0 && p.z == 0) || dist_sq(p, base) == 0) continue;
+                // On rigs without the spine joint, estimate mid-body, never aim at the head.
+                point = name == spine ? p : Vec3{(base.x + p.x) * 0.5f,
+                    (base.y + p.y) * 0.5f, (base.z + p.z) * 0.5f};
+                break;
+            }
+        }
+        if (count < samples.size()) samples[count++] = {target, point};
+        return point;
+    }
+};
+
+bool aim_task_moved(Vec3 point, Vec3 previous, bool teammate) {
+    const float dz = std::fabs(point.z - previous.z);
+    // Refresh a posture change without restarting the task for every walking bob.
+    return (teammate && dz > 0.15f) ||
+        std::fabs(point.x - previous.x) + std::fabs(point.y - previous.y) + dz > 1.0f;
+}
+
+Vec3 npc_aim_point(Ref target, bool hasHumanPed) {
     const Vec3 tp = A::GET_ENTITY_COORDS(target, true);
     if (!finite(tp)) return tp;
     // Animals (dogs, etc.) are low to the ground: GET_ENTITY_COORDS is already their torso center.
@@ -4323,6 +4323,11 @@ void run(void*) {
         const bool protDeadNow = valid(player) && ((hasIsDead && A::IS_ENTITY_DEAD(player)) ||
                                                    (hasPedDead && A::IS_PED_DEAD_OR_DYING(player, true)));
         const std::uint32_t protCurWpn = valid(player) ? clone_current_weapon(player, hasGetCurWpn, hasHeldWpn) : 0;
+        TeamAimFrame teamFrame{hasBoneIndex && hasBonePos};
+        const auto target_aim_point = [&](Ref target) {
+            return team_aim(target, player, clones, friendlyFireEnabled)
+                ? teamFrame.resolve(target) : npc_aim_point(target, hasHumanPed);
+        };
         const bool canAim = !menuBlocksGameplay && !g_demoTarget && !appearanceRequest &&
                                          protOnFoot && !protDeadNow && finite(ppos) &&
                                          supports_player_aim(protCurWpn, hasGunCheck, hasBinocularCheck);
@@ -4406,7 +4411,7 @@ void run(void*) {
                         wantPlayerPose = true;
                         if (hasDisableControl) A::DISABLE_CONTROL_ACTION(0, 0xF8982F00u, true);
                         if (pFireInput && hasDisableControl && (hasShootIgnore || hasShootBullet)) {
-                            const Vec3 aimPos = target_aim_point(target, hasHumanPed);
+                            const Vec3 aimPos = target_aim_point(target);
                             if (finite(aimPos)) {
                                 A::DISABLE_CONTROL_ACTION(0, 0x07CE1E61u, true);
                                 if (!hasPedShooting || !A::IS_PED_SHOOTING(player)) {
@@ -4434,7 +4439,7 @@ void run(void*) {
                 // When no target is locked, aim horizontally straight ahead (never at the sky!)
                 Vec3 aimPos{ppos.x + pAimDx * 25.0f, ppos.y + pAimDy * 25.0f, ppos.z + 0.45f};
                 if (valid(target)) {
-                    const Vec3 tp = target_aim_point(target, hasHumanPed);
+                    const Vec3 tp = target_aim_point(target);
                     if (finite(tp)) aimPos = tp;
                 }
                 const float aimHdg = wrap_rad(std::atan2(-(aimPos.x - ppos.x), aimPos.y - ppos.y));
@@ -4459,7 +4464,7 @@ void run(void*) {
                         aimSpeed = 0.0f;
                     }
                     const bool goMoved = (std::fabs(go.x - protCombat.lastAimGo.x) + std::fabs(go.y - protCombat.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = (std::fabs(aimPos.x - protCombat.lastAimTarget.x) + std::fabs(aimPos.y - protCombat.lastAimTarget.y) + std::fabs(aimPos.z - protCombat.lastAimTarget.z)) > 1.0f;
+                    const bool aimMoved = aim_task_moved(aimPos, protCombat.lastAimTarget, instantAim && valid(target));
                     if (freshAim || walking != protCombat.lastAimWalking || goMoved || aimMoved || (tNow - protCombat.lastAimTaskMs >= 2500)) {
                         A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(player, go, aimPos, aimSpeed, 0.5f, 0, instantAim ? 1 : 0, 0, Ref{});
                         protCombat.lastAimTaskMs = tNow;
@@ -4827,7 +4832,7 @@ void run(void*) {
                                     hasHumanPed, aimDx, aimDy);
                                 Vec3 aimPos{cpos.x + aimDx * 25.0f, cpos.y + aimDy * 25.0f, cpos.z + 0.4f};
                                 if (valid(target)) {
-                                    Vec3 tp = target_aim_point(target, hasHumanPed);
+                                    Vec3 tp = target_aim_point(target);
                                     if (finite(tp)) aimPos = tp;
                                 }
                                 const bool lockChanged = !same(target, prevLock);
@@ -4870,7 +4875,7 @@ void run(void*) {
                     42.0f, player, clones, hasForward, hasIsDead, friendlyFireEnabled, hasHumanPed, aimDx, aimDy);
                 Vec3 aimPos{cpos.x + aimDx * 25.0f, cpos.y + aimDy * 25.0f, cpos.z + 0.45f};
                 if (valid(target)) {
-                    Vec3 tp = target_aim_point(target, hasHumanPed);
+                    Vec3 tp = target_aim_point(target);
                     if (finite(tp)) aimPos = tp;
                 }
 
@@ -4911,7 +4916,7 @@ void run(void*) {
                         aimSpeed = 0.0f;
                     }
                     const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 1.0f;
+                    const bool aimMoved = aim_task_moved(aimPos, c.lastAimTarget, instantAim && valid(target));
                     if (freshAim || walking != c.lastAimWalking || goMoved || aimMoved || (tNow - c.lastAimTaskMs >= 3500)) {
                         A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, instantAim ? 1 : 0, 0, Ref{});
                         c.lastAimTaskMs = tNow;
@@ -5029,7 +5034,7 @@ void run(void*) {
             if (hasScreenCoord && !menu.IsOpen()) {
                 const auto append_lock_reticle = [&](Ref target, shvi::ui::Color color, const char* tag) {
                     if (!valid(target) || !A::DOES_ENTITY_EXIST(target)) return;
-                    const Vec3 tp = target_aim_point(target, hasHumanPed);
+                    const Vec3 tp = target_aim_point(target);
                     if (!finite(tp)) return;
                     float sx = 0.0f, sy = 0.0f;
                     if (A::GET_SCREEN_COORD_FROM_WORLD_COORD(tp, shvi_p2u(&sx), shvi_p2u(&sy)) &&

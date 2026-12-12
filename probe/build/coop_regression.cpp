@@ -15,6 +15,8 @@ Ref animal{};
 std::vector<Ref> shotOwners;
 Vec3 shotStart{};
 int muzzleIndex = 4;
+int spineIndex = 6, poseReads = 0, indexReads = 0;
+Vec3 spinePosition{};
 int passengers = 3;
 int unavailableSeat = -2;
 Ref deadPed{};
@@ -94,9 +96,16 @@ std::uint64_t* native_call() {
         result[0] = 700;
         result[1] = 4;
     } else if (hash == shvi_engine_hash("GET_ENTITY_BONE_INDEX_BY_NAME")) {
+        ++indexReads;
+        if (static_cast<std::uint32_t>(args.at(2)) == joaat("skel_spine2")) {
+            result[0] = spineIndex;
+            return result;
+        }
         result[0] = args.at(0) == 700 ? muzzleIndex : 5;
     } else if (hash == shvi_engine_hash("GET_WORLD_POSITION_OF_ENTITY_BONE")) {
+        ++poseReads;
         Vec3 point{3.5f, 0.1f, args.at(2) == 4 ? 0.75f : 0.5f};
+        if (args.at(2) == spineIndex) point = spinePosition;
         std::memcpy(result, &point, sizeof(point));
     } else if (hash == shvi_engine_hash("VI_COOP_OVERLAY_READY")) {
         result[0] = overlayDrawing;
@@ -391,6 +400,57 @@ void test_friendly_fire_damage() {
            "Returning a borrowed clone to the world must clear the co-op damage rule.");
 }
 
+void test_team_aim_pose() {
+    const Ref players[] = {{100, 3}, {101, 9}, {102, 20}, {103, 40}};
+    std::vector<CloneSlot> clones(3);
+    for (int i = 0; i < 3; ++i) clones[i].actor = players[i + 1];
+    for (Ref self : players) for (Ref target : players) {
+        if (same(self, target)) continue;
+        const Vec3 origin = A::GET_ENTITY_COORDS(self, true);
+        Ref lock = target;
+        bool held = false;
+        float dx = 0, dy = 0;
+        Vec3 previous{};
+        for (float height : {0.25f, 0.05f, -0.25f, 0.25f}) {
+            TeamAimFrame frame{true};
+            spineIndex = spineIndex == 6 ? 7 : 6;
+            spinePosition = {static_cast<float>(target.hi) + height, -height, height};
+            expect(same(update_aim_lock(lock, held, self, origin, 0, 0, 1, 0, 0, 1,
+                   42, players[0], clones, false, true, true, true, dx, dy), target),
+                   "Posture changes must preserve a valid teammate lock.");
+            indexReads = poseReads = 0;
+            const Vec3 point = frame.resolve(lock);
+            expect(dist_sq(point, spinePosition) == 0 && dist_sq(frame.resolve(lock), point) == 0 &&
+                   indexReads == 1 && poseReads == 1, "Sample the current rig once per target per tick.");
+            expect(aim_task_moved(point, previous, true), "Follow crouching and standing promptly.");
+            previous = point;
+        }
+        expect(!is_valid_combat_target(target, self, origin, 42, players[0], clones, true, false),
+               "Friendly Fire OFF must reject every teammate.");
+        deadPed = target;
+        expect(!is_valid_combat_target(target, self, origin, 42, players[0], clones, true, true),
+               "Dead teammates cannot retain a lock.");
+        deadPed = {};
+        expect(is_valid_combat_target(target, self, origin, 42, players[0], clones, true, true),
+               "Revived teammates must be eligible again.");
+    }
+    indexReads = poseReads = 0;
+    expect(!aim_task_moved({0, 0, 0.05f}, {}, true) && !aim_task_moved({0, 0, 0.5f}, {}, false),
+           "Ignore small animation changes and preserve NPC task cadence.");
+    expect(TeamAimFrame{false}.resolve(players[0]).z == 0.25f &&
+           npc_aim_point(players[1], true).z == 0.25f && !indexReads && !poseReads,
+           "Missing natives and NPCs must preserve legacy behavior without bone queries.");
+    spineIndex = -1;
+    expect(TeamAimFrame{true}.resolve(players[0]).z == 0.25f && poseReads == 1,
+           "Skip an invalid spine index and use the midpoint to the head.");
+    spineIndex = 6;
+    for (Vec3 bad : {Vec3{}, Vec3{99, 0, 0}, Vec3{9, 0, NAN}}) {
+        spinePosition = bad;
+        expect(TeamAimFrame{true}.resolve(players[1]).z == 0.25f,
+               "Reject invalid or distant rig samples.");
+    }
+}
+
 void test_friendly_fire_aim() {
     const Ref protagonist{100, 3}, clone{101, 4}, npc{201, 8};
     std::vector<CloneSlot> clones(1);
@@ -461,8 +521,22 @@ void test_friendly_fire_aim() {
     skinCandidates = {animal, nearbyNpc, npc, protagonist, clone};
     expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, false), nearbyNpc),
            "A nearby bird must not displace a human target.");
-    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), clone),
-           "With Friendly Fire, an aligned teammate must beat closer ambient pedestrians.");
+    expect(same(find_combat_target(protagonist, origin, 1, 0, 40, protagonist, clones, true, true), nearbyNpc),
+           "At equal angles the closer NPC must beat a teammate even with Friendly Fire on.");
+    // Mock peds lie on the X axis at 2, 4 and 8. Offset the shooter to separate their bearings.
+    const Vec3 offset{0, -1, 0};
+    expect(same(find_combat_target(protagonist, offset, 8 / std::sqrt(65.f), 1 / std::sqrt(65.f),
+                40, protagonist, clones, true, true), npc),
+           "A well-aligned NPC must beat a closer teammate inside the former priority cone.");
+    expect(same(find_combat_target(protagonist, offset, 4 / std::sqrt(17.f), 1 / std::sqrt(17.f),
+                40, protagonist, clones, true, true), clone),
+           "A well-aligned teammate must also beat a closer NPC.");
+    const Ref middleNpc{252, 3};
+    skinCandidates.push_back(middleNpc);
+    expect(same(switch_aim_target_directional(nearbyNpc, 1, protagonist, origin, 1, 0, 40,
+                protagonist, clones, true, true), middleNpc),
+           "Right cycling must visit the intervening NPC before the clone.");
+    skinCandidates.pop_back();
     expect(same(find_combat_target(protagonist, origin, 1, 0, 2.4f, protagonist, clones, true, false, {}, false), animal),
            "The separate break-free search must still detect animal attacks.");
     lock = animal;
@@ -472,8 +546,13 @@ void test_friendly_fire_aim() {
     for (int i = 0; i < 3; ++i) {
         expect(same(update_aim_lock(lock, stickHeld, protagonist, origin, 0, 1, 1, 0, 0, 1,
                     40, protagonist, clones, false, true, true, true, dx, dy), clone),
-               "A held stick must select the aligned teammate once without cycling away.");
+               "A held stick must switch once to the next best target without cycling away.");
     }
+    update_aim_lock(lock, stickHeld, protagonist, origin, 0, 0, 1, 0, 0, 1,
+                    40, protagonist, clones, false, true, true, true, dx, dy);
+    expect(same(update_aim_lock(lock, stickHeld, protagonist, origin, 0, 1, 1, 0, 0, 1,
+                40, protagonist, clones, false, true, true, true, dx, dy), nearbyNpc),
+           "A second flick must leave the clone and select the NPC in the same direction.");
     expect(same(switch_aim_target_directional(nearbyNpc, -1, protagonist, origin, 1, 0, 40,
                 protagonist, clones, true, false), npc), "Manual cycling must skip animals.");
     animal = {};
@@ -835,6 +914,7 @@ int main() {
     test_friendly_fire_preferences();
     test_friendly_fire_damage();
     test_friendly_fire_aim();
+    test_team_aim_pose();
     test_friendly_fire_menu();
     test_health_bars();
     test_solo_camera_and_testing();

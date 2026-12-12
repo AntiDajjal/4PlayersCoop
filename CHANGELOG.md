@@ -15,8 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- With Friendly Fire enabled, co-op auto-aim follows a teammate's torso as they crouch, move or stand up.
 - P1 releases the aiming pose when changing equipment and retries an unconfirmed aim request. Binoculars keep their normal controls.
-- Co-op auto-aim skips animals and prioritizes teammates in the aiming direction when Friendly Fire is on. Holding the right stick no longer cycles repeatedly.
+- Co-op auto-aim skips animals and ranks NPCs and teammates by the same angle and distance rules when Friendly Fire is on. Switching sideways no longer skips NPCs, and holding the right stick switches only once.
 - On-foot shots now register independently of the aiming animation. P1 raises the weapon with Dynamic Camera and shots use the weapon model muzzle when available.
 
 - Player creation, Testing, overhead badges and targeting use P1 for the protagonist and P2 through P4 for teammates. Numbers stay fixed after removal or revival.
