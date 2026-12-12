@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **M-04** A player’s device becomes available again when their actor or body disappears. Revivable players and pending spawns keep their assignments.
+- **M-05** Ctrl+7/8/9 now respect reserved devices and save assignments just like the co-op menu. Testing still transfers control temporarily.
+
 - **H-01** Clone creation can retry after a completed task returns no live actor. If the task becomes unreadable, its slot stays reserved while the game checks for a late result. Other slots remain available. If the task could not be retained, restart the game before reusing that slot to avoid a duplicate clone.
 - **M-03** P2-P4 now leave the active team immediately when removal starts. A five-second timeout keeps the slot reserved, hides tags and health bars, and offers a retry. Late confirmation still completes the request.
 - **H-02** Borrowed NPCs regain their saved relationship groups and event behavior. Their return never calls `DELETE_PED`. Story actors require a matching persistent identity before despawn.

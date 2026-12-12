@@ -487,6 +487,69 @@ void test_slow_clone_creation() {
     removalMock = nullptr;
 }
 
+void test_device_recovery() {
+    using D = InputDevice;
+    const auto dir = std::filesystem::current_path() / ("coop-devices-" + std::to_string(now_ms()));
+    const auto* data = _wgetenv(L"LARP_DATA_DIR");
+    const std::wstring previous = data ? data : L"";
+    expect(std::filesystem::create_directory(dir) && !_wputenv_s(L"LARP_DATA_DIR", dir.c_str()),
+           "Isolate the device profile.");
+    RemovalMock engine;
+    removalMock = &engine;
+    std::vector<CloneSlot> clones(2), corpses;
+    clones[0].actor = engine.actor;
+    clones[0].device = D::Pad1;
+    clones[1].actor = {12, 3};
+    clones[1].slotId = 2;
+    clones[1].device = D::Pad0;
+    std::vector<PendingSpawn> pending(1);
+    pending[0].slotId = 1;
+    std::array<ClonePreferences, kMaxClones> prefs{};
+    prefs[0] = {D::Pad1, false};
+    prefs[1] = {D::Pad2, false};
+    bool connected[4]{true, true, true, true};
+    WinMmPadInfo joy[kMaxWinMmPads]{};
+    const auto available = [&](std::size_t slot, D device) {
+        return can_assign_device(slot, device, clones, prefs, connected, joy, D::Keyboard);
+    };
+    const auto prune = [&] {
+        prune_missing_clones(engine.protagonist, clones, corpses, pending,
+            [](auto& slots, auto it) { return slots.erase(it); },
+            [&](std::size_t slot) {
+                expect(set_clone_preference(prefs, slot, {}, D::Keyboard, true), "Persist device release.");
+            });
+    };
+    deadPed = engine.actor;
+    move_dead_clones(clones, corpses, 100, true, false);
+    deadPed = {};
+    prune();
+    const auto next = cycle_device_for_clone(clones.front(), available);
+    expect(next == D::Pad3 && !available(2, D::Keyboard) && !available(1, D::Pad0),
+           "Cycling skips P1, live devices, the dead player and the pending spawn.");
+    expect(set_clone_preference(prefs, 2, {next, false}, D::Keyboard, true), "Save the hotkey selection.");
+    std::array<ClonePreferences, kMaxClones> saved{};
+    D primary = D::None;
+    read_input_preferences(primary, saved);
+    expect(primary == D::Keyboard && saved[0].device == D::Pad1 && saved[2].device == next,
+           "Reload the physical assignment without losing the revivable player's controller.");
+    engine.exists = false;
+    engine.failExistence = true;
+    prune();
+    expect(corpses.size() == 1 && !available(2, D::Pad1), "An unreadable body retains its reservation.");
+    engine.failExistence = false;
+    prune();
+    read_input_preferences(primary, saved);
+    expect(corpses.empty() && available(2, D::Pad1) && saved[0].autoAssignDevice &&
+           saved[1].device == D::Pad2 && saved[2].device == next, "Only the missing body releases its device.");
+    clones.front().actor = engine.actor;
+    prune();
+    expect(clones.empty() && available(0, next), "A vanished live player releases its controller too.");
+    removalMock = nullptr;
+    expect(!_wputenv_s(L"LARP_DATA_DIR", previous.c_str()), "Restore the data directory.");
+    std::filesystem::remove(dir / "coop-input.cfg");
+    std::filesystem::remove(dir);
+}
+
 void test_dead_clone() {
     const Ref fallen{12, 2}, survivor{12, 3};
     std::vector<CloneSlot> clones(2), corpses;
@@ -1250,6 +1313,7 @@ int main() {
     test_slow_clone_creation();
     test_clone_creation_recovery();
     test_dead_clone();
+    test_device_recovery();
     skinCandidates.resize(257, Ref{11, 30});
     skinCandidates.push_back({11, 1});
     skinCandidates.push_back({11, 3});

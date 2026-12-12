@@ -468,6 +468,12 @@ bool save_input_preferences(InputDevice protagonist, const std::array<ClonePrefe
     return coop_input::SavePreferences(coop_input::PreferencesPath(), contents);
 }
 
+bool set_clone_preference(std::array<ClonePreferences, kMaxClones>& preferences, std::size_t slot,
+                          ClonePreferences preference, InputDevice protagonist, bool persist) {
+    preferences[slot] = preference;
+    return !persist || save_input_preferences(protagonist, preferences);
+}
+
 std::size_t next_demo_target(std::size_t current, const std::vector<CloneSlot>& clones) {
     for (std::size_t slot = current; slot < kMaxClones; ++slot) {
         if (find_active_clone(clones, slot) != clones.end()) return slot + 1;
@@ -1279,8 +1285,22 @@ InputDevice pick_default_device(const std::vector<CloneSlot>& clones, const bool
     return InputDevice::None;
 }
 
-InputDevice cycle_device_for_clone(const std::vector<CloneSlot>& clones, int idx,
-                                   const bool padConnected[4], const WinMmPadInfo winmm[kMaxWinMmPads], InputDevice primary) {
+bool can_assign_device(std::size_t slot, InputDevice device, const std::vector<CloneSlot>& clones,
+                       const std::array<ClonePreferences, kMaxClones>& preferences,
+                       const bool padConnected[4], const WinMmPadInfo winmm[kMaxWinMmPads], InputDevice primary) {
+    if (device == InputDevice::None) return true;
+    if (device == primary || !is_device_available(device, padConnected, winmm)) return false;
+    for (std::size_t other = 0; other < preferences.size(); ++other) {
+        if (other == slot) continue;
+        const auto actor = find_active_clone(clones, other);
+        if ((actor != clones.end() && actor->device == device) ||
+            (!preferences[other].autoAssignDevice && preferences[other].device == device)) return false;
+    }
+    return true;
+}
+
+template<class CanAssign>
+InputDevice cycle_device_for_clone(const CloneSlot& clone, CanAssign canAssign) {
     constexpr InputDevice kOrder[] = {
         InputDevice::Pad0, InputDevice::Pad1, InputDevice::Pad2, InputDevice::Pad3,
         InputDevice::Joy0, InputDevice::Joy1, InputDevice::Joy2, InputDevice::Joy3,
@@ -1289,15 +1309,13 @@ InputDevice cycle_device_for_clone(const std::vector<CloneSlot>& clones, int idx
     constexpr int kCount = static_cast<int>(sizeof(kOrder) / sizeof(kOrder[0]));
     int cur = 0;
     for (int i = 0; i < kCount; ++i) {
-        if (kOrder[i] == clones[idx].device) { cur = i; break; }
+        if (kOrder[i] == clone.device) { cur = i; break; }
     }
     for (int step = 1; step <= kCount; ++step) {
         InputDevice cand = kOrder[(cur + step) % kCount];
-        if (cand != primary && is_device_available(cand, padConnected, winmm) && !device_in_use(clones, cand, idx)) {
-            return cand;
-        }
+        if (canAssign(clone.slotId, cand)) return cand;
     }
-    return clones[idx].device;
+    return clone.device;
 }
 
 CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], const bool padConnected[4],
@@ -2519,6 +2537,24 @@ void move_dead_clones(std::vector<CloneSlot>& clones, std::vector<CloneSlot>& co
     }
 }
 
+template<class Erase, class FreeDevice>
+void prune_missing_clones(Ref player, std::vector<CloneSlot>& clones, std::vector<CloneSlot>& corpses,
+                          const std::vector<PendingSpawn>& pending, Erase erase, FreeDevice freeDevice) {
+    for (auto* slots : {&clones, &corpses}) {
+        for (auto it = slots->begin(); it != slots->end();) {
+            if (!same(it->actor, player) && (A::DOES_ENTITY_EXIST(it->actor) || !dispatched())) {
+                ++it;
+                continue;
+            }
+            const auto slot = it->slotId;
+            it = erase(*slots, it);
+            if (find_active_clone(clones, slot) == clones.end() &&
+                find_active_clone(corpses, slot) == corpses.end() &&
+                find_active_clone(pending, slot) == pending.end()) freeDevice(slot);
+        }
+    }
+}
+
 constexpr std::uint64_t kAutoReviveDelayMs = 5000;
 
 // Respawning may resume script ticks before the destination has finished loading.
@@ -3226,18 +3262,33 @@ void run(void*) {
             if (changed) update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
         }
 
+        const auto can_assign = [&](std::size_t slot, InputDevice device) {
+            return can_assign_device(slot, device, clones, slotPreferences, padConnected, winmmPads, primaryPad);
+        };
+        const auto assign_device = [&](std::size_t slot, InputDevice device, bool automatic) {
+            if (!set_clone_preference(slotPreferences, slot, {device, automatic}, protagonistDevice, hostRouting)) {
+                set_status("The device assignment could not be saved");
+            }
+            const auto actor = find_active_clone(clones, slot);
+            if (actor == clones.end()) return;
+            actor->device = device;
+            actor->lastTaskHdgRad = -10.0f;
+            if (device != InputDevice::None) {
+                const auto id = static_cast<int>(device);
+                prevJump[id] = prevVehToggle[id] = prevWeaponCycle[id] = true;
+            }
+        };
         const auto free_device = [&](std::size_t slot) {
             if (!slotPreferences[slot].autoAssignDevice) {
                 const auto freedDevice = slotPreferences[slot].device;
-                slotPreferences[slot] = {};
+                if (!set_clone_preference(slotPreferences, slot, {}, protagonistDevice, inputPreferencesLoaded)) {
+                    api->log("story_probe: could not save the freed clone device");
+                }
                 // Releasing an earlier controller must not reroute an active protagonist.
                 if (hostRouting && protagonistDevice == InputDevice::None &&
                     primaryPad != InputDevice::None && freedDevice != primaryPad &&
                     resolve_protagonist() == freedDevice) {
                     retainedProtagonistDevice = primaryPad;
-                }
-                if (inputPreferencesLoaded && !save_input_preferences(protagonistDevice, slotPreferences)) {
-                    api->log("story_probe: could not save the freed clone device");
                 }
             }
         };
@@ -3276,13 +3327,7 @@ void run(void*) {
             return advance_cleanup(it, player, cleanupSupport, tNow, free_device, request_create);
         };
         for (auto it = removals.begin(); it != removals.end();) it = process_removal(it);
-        for (auto* slots : {&clones, &corpses}) {
-            for (auto it = slots->begin(); it != slots->end();) {
-                if (same(it->actor, player) || (!A::DOES_ENTITY_EXIST(it->actor) && dispatched()))
-                    it = erase_clone(*slots, it);
-                else ++it;
-            }
-        }
+        prune_missing_clones(player, clones, corpses, pendingSpawns, erase_clone, free_device);
         if (g_demoTarget && (!has_main_device() ||
             find_active_clone(clones, g_demoTarget - 1) == clones.end())) {
             set_demo_target(0);
@@ -3407,17 +3452,6 @@ void run(void*) {
                 char label[48];
                 std::snprintf(label, sizeof(label), "Controller %d (%s)", number, device_name(device, winmmPads));
                 return label;
-            };
-            const auto can_assign = [&](std::size_t slot, InputDevice device) {
-                if (device == InputDevice::None) return true;
-                if (device == primaryPad || !is_device_available(device, padConnected, winmmPads)) return false;
-                for (std::size_t other = 0; other < kMaxClones; ++other) {
-                    if (other == slot) continue;
-                    const auto actor = find_active_clone(clones, other);
-                    if ((actor != clones.end() && actor->device == device) ||
-                        (!slotPreferences[other].autoAssignDevice && slotPreferences[other].device == device)) return false;
-                }
-                return true;
             };
             const auto build_view = [&] {
                 coop_menu::View view{};
@@ -3552,19 +3586,7 @@ void run(void*) {
                         const bool automatic = command->device == -1;
                         const auto device = automatic ? InputDevice::None : static_cast<InputDevice>(command->device);
                         if (!can_assign(command->slot, device)) break;
-                        slotPreferences[command->slot] = {device, automatic};
-                        if (hostRouting && !save_input_preferences(protagonistDevice, slotPreferences)) {
-                            set_status("The device assignment could not be saved");
-                        }
-                        const auto actor = find_active_clone(clones, command->slot);
-                        if (actor != clones.end()) {
-                            actor->device = device;
-                            actor->lastTaskHdgRad = -10.0f;
-                            if (device != InputDevice::None) {
-                                const auto id = static_cast<int>(device);
-                                prevJump[id] = prevVehToggle[id] = prevWeaponCycle[id] = true;
-                            }
-                        }
+                        assign_device(command->slot, device, automatic);
                         menu.Handle(shvi::ui::Action::Back);
                         break;
                     }
@@ -3884,11 +3906,8 @@ void run(void*) {
                     set_status("Create that player before assigning its device");
                     continue;
                 }
-                const auto index = static_cast<int>(clone - clones.begin());
-                const auto next = cycle_device_for_clone(clones, index, padConnected, winmmPads, primaryPad);
-                clone->device = next;
-                clone->lastTaskHdgRad = -10.0f;
-                slotPreferences[idx] = {next, false};
+                const auto next = cycle_device_for_clone(*clone, can_assign);
+                assign_device(idx, next, false);
                 update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
             }
         }
