@@ -19,11 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **H-01** Clone creation can retry after a completed task returns no live actor. If the task becomes unreadable, its slot stays reserved while the game checks for a late result. Other slots remain available. If the task could not be retained, restart the game before reusing that slot to avoid a duplicate clone.
 - **M-03** P2-P4 now leave the active team immediately when removal starts. A five-second timeout keeps the slot reserved, hides tags and health bars, and offers a retry. Late confirmation still completes the request.
 - **H-02** Borrowed NPCs regain their saved relationship groups and event behavior. Their return never calls `DELETE_PED`. Story actors require a matching persistent identity before despawn.
 - **H-03** Appearance changes track the outgoing actor until cleanup is confirmed. Another change cannot accumulate hidden actors in the same slot.
 - Removal now checks eligible script ticks separately from native retries and logs dispatch failures, mission ownership, full actor references and elapsed time. Use the matching co-op ABI 1.8 core and plugin together.
-
 - With Friendly Fire enabled, co-op auto-aim follows a teammate's torso as they crouch, move or stand up.
 - P1 releases the aiming pose when changing equipment and retries an unconfirmed aim request. Binoculars keep their normal controls.
 - Co-op auto-aim skips animals and ranks NPCs and teammates by the same angle and distance rules when Friendly Fire is on. Switching sideways no longer skips NPCs, and holding the right stick switches only once.

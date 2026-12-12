@@ -107,7 +107,7 @@ diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
 diff --git a/samples/trainer/trainer.hpp b/samples/trainer/trainer.hpp
 --- a/samples/trainer/trainer.hpp
 +++ b/samples/trainer/trainer.hpp
-@@ -223,10 +223,13 @@
+@@ -223,10 +223,15 @@
      bool showStatus = true;
      bool pinTask = false;            // run-22 experiment, autorun step settings.pintask
      bool runBlocked = false;         // run features marked blocked anyway: for tests and for retrying them in a run, not in the menu
@@ -116,46 +116,76 @@ diff --git a/samples/trainer/trainer.hpp b/samples/trainer/trainer.hpp
  
  class Trainer {
  public:
-+    Ref ConfirmedSpawn() const { return confirmedSpawn_; }
 +    bool SpawnPending() const { return watch_.active || retry_.active; }
++    bool SpawnUncertain() const { return uncertain_; }
++    bool SpawnPinLost() const { return uncertain_ && !watch_.pin; }
++    Ref ConfirmedSpawn() const { return confirmedSpawn_; }
      using Exists = std::function<bool(const char*)>;
      using Clock = std::function<std::uint32_t()>;
  
-@@ -769,6 +772,7 @@
+@@ -693,7 +698,7 @@
+         char m[160];
+         std::snprintf(m, sizeof(m), "trainer: %s 0x%llX -> status %d, task 0x%llX", what, static_cast<unsigned long long>(model), rc, static_cast<unsigned long long>(task));
+         Log(m);
+-        if (rc == SHVI_OK && task) DumpTask(task, "at return");
++        if (!settings.requireSpawnTaskResult && rc == SHVI_OK && task) DumpTask(task, "at return");
+     }
+     static void BumpWord(std::uint64_t at) { guarded::Bump16(static_cast<std::uintptr_t>(at)); }
+     static bool ReadWordsAt(std::uint64_t at, std::uint64_t* q, int n) {
+@@ -769,6 +774,8 @@
          return guarded::Copy(out, static_cast<std::uintptr_t>(task) + 0x28, sizeof(Ref));
      }
      SpawnWatch watch_;
++    bool uncertain_ = false;
 +    Ref confirmedSpawn_{};
      Ref lastSpawned_{};
      Ref lastCharacter_{};
      int CountModelNear(std::uint32_t kind, ModelKey model, const Vec3& pos, float radius) {
-@@ -815,8 +819,10 @@
+@@ -814,7 +821,43 @@
+             ++watch_.newLogged;
          }
      }
++    bool ReadPinnedSpawn(Ref& made, bool& terminal) const {
++        // Read status and result together. An unreadable result is not an empty Ref.
++        std::uint64_t words[7]{};
++        if (!watch_.pin || !ReadWordsAt(watch_.task, words, 7)) return false;
++        terminal = ((words[2] >> 16) & 0xFF) == 5;
++        made = Ref{words[5], words[6]};
++        return true;
++    }
++    void CheckPinnedSpawn() {
++        if (!watch_.active || !watch_.pin || retry_.active ||
++            static_cast<std::int32_t>(ctx_.nowMs - watch_.next) < 0) return;
++        watch_.next = ctx_.nowMs + 1000;
++        Ref made{};
++        bool terminal = false;
++        if (!ReadPinnedSpawn(made, terminal)) {
++            if (!uncertain_) Log("trainer: spawn task unreadable; keeping pin and slot");
++            uncertain_ = true;
++            return;
++        }
++        uncertain_ = false;
++        const bool exists = Valid(made) && A::DOES_ENTITY_EXIST(made);
++        if (Valid(made) && !shvi::api()->native_call_succeeded()) {
++            uncertain_ = true; // Dispatch failure cannot prove absence, even on a terminal task.
++            return;
++        }
++        if (exists) {
++            confirmedSpawn_ = lastSpawned_ = made;
++            Log("trainer: spawn confirmed by pinned task");
++        } else if (!terminal) {
++            return; // Neither elapsed time nor nearby actors establish failure.
++        } else {
++            Log("trainer: terminal spawn task has no live entity");
++        }
++        EndWatch();
++    }
      void CheckSpawnWatch() {
--        LogNewEntities();
--        if (watch_.active && watch_.task && watch_.changes < 14) {  // every tick: log the task whenever it changes
-+        const bool requireTask = settings.requireSpawnTaskResult;
-+        if (!requireTask) LogNewEntities();
-+        const bool canReadTask = watch_.task && (!requireTask || watch_.pin);
-+        if (watch_.active && canReadTask && watch_.changes < 14) {  // every tick: log the task whenever it changes
++        if (settings.requireSpawnTaskResult) return CheckPinnedSpawn();
+         LogNewEntities();
+         if (watch_.active && watch_.task && watch_.changes < 14) {  // every tick: log the task whenever it changes
              std::uint64_t q[12] = {};
-             if (ReadWordsAt(watch_.task - 0x20, q, 12) && std::memcmp(q, watch_.last, sizeof(q)) != 0) {
-                 std::memcpy(watch_.last, q, sizeof(q));
-@@ -835,20 +841,22 @@
-         }
-         if (!watch_.active || ctx_.nowMs < watch_.next) return;
-         watch_.next = ctx_.nowMs + 1000;
--        int now = CountModelNear(watch_.kind, watch_.model, watch_.pos, 30.0f);
-+        const int now = requireTask ? 0 : CountModelNear(watch_.kind, watch_.model, watch_.pos, 30.0f);
-         char m[200];
-         Ref made{};
--        if (watch_.task && ReadTaskResult(watch_.task, &made) && Valid(made)) {
-+        if (canReadTask && ReadTaskResult(watch_.task, &made) &&
-+            Valid(made) && (!requireTask || A::DOES_ENTITY_EXIST(made))) {
-             ModelKey mdl = ModelOf(made);
-             Vec3 at = A::GET_ENTITY_COORDS(made, false);
-             std::snprintf(m, sizeof(m), "trainer: spawn confirmed by the task: reference %llX:%llX, model 0x%llX, at %.1f %.1f %.1f",
+@@ -845,6 +888,7 @@
                            static_cast<unsigned long long>(made.lo), static_cast<unsigned long long>(made.hi), static_cast<unsigned long long>(mdl), at.x, at.y, at.z);
              Log(m);
              lastSpawned_ = made;
@@ -163,36 +193,50 @@ diff --git a/samples/trainer/trainer.hpp b/samples/trainer/trainer.hpp
              EndWatch();
              return;
          }
--        if (watch_.task && (watch_.dumps < 3 || watch_.dumps % 10 == 0)) {
-+        if (canReadTask && (watch_.dumps < 3 || watch_.dumps % 10 == 0)) {
-             DumpTask(watch_.task, "later");
-             std::vector<Ref> all(512);
-             char d[96];
-@@ -856,6 +864,12 @@
-             Log(d);
+@@ -868,6 +912,11 @@
          }
-         ++watch_.dumps;
-+        if (requireTask) {
-+            // Time elapsed and nearby peds cannot prove that this creation failed.
-+            // Wait for the pinned task, including across cutscenes and slow streaming.
-+            if (watch_.pin && FailedAtOnce(watch_.task)) EndWatch();
-+            return;
+     }
+     void SpawnPed(const Ctx& c, ModelKey model) {
++        if (settings.requireSpawnTaskResult) {
++            if (uncertain_ || (watch_.active && !retry_.active)) return;
++            confirmedSpawn_ = {};
++            uncertain_ = false;
 +        }
-         if (now > watch_.before) {
-             std::snprintf(m, sizeof(m), "trainer: spawn confirmed: %d entit%s of model 0x%llX near the spawn point (was %d)", now, now == 1 ? "y" : "ies",
-                           static_cast<unsigned long long>(watch_.model), watch_.before);
-@@ -882,7 +896,10 @@
+         if (!model) { Log("trainer: no model selected"); return; }
+         Vec3 p = Ahead(c);
+         StartSpawnWatch(SHVI_ENTITY_PED, model, p);
+@@ -882,6 +931,31 @@
          int rc = callScript_(kNativeModule, kCreatePedWrapper, a, 13, &task, 1);
          LogScriptCall("ped creation", model, rc, task);
          watch_.task = rc == SHVI_OK ? task : 0;
--        if (FailedAtOnce(watch_.task)) { ScheduleRetry(true, model); return; }
-+        if (FailedAtOnce(watch_.task) || (settings.requireSpawnTaskResult && rc != SHVI_OK)) {
-+            ScheduleRetry(true, model);
++        if (settings.requireSpawnTaskResult) {
++            // Only retry refusals known to precede execution. A script fault may
++            // have dispatched work before returning SHVI_E_INVALID_ARG.
++            if (!task && (rc == SHVI_E_NOT_READY || rc == SHVI_E_BLOCKED || rc == SHVI_E_UNSUPPORTED)) {
++                ScheduleRetry(true, model);
++                return;
++            }
++            PinWatchedTask();
++            // Preserve the fast, bounded retry for immediate engine gate refusals.
++            Ref made{};
++            bool terminal = false;
++            if (ReadPinnedSpawn(made, terminal) && terminal && !Valid(made)) {
++                EndWatch();
++                ScheduleRetry(true, model);
++                return;
++            }
++            retry_.active = false;
++            if (!watch_.pin) {
++                watch_.task = 0; // Never inspect or re-pin a weak reference on a later tick.
++                uncertain_ = true;
++                Log("trainer: no retained spawn task; slot reserved until game restart");
++                EndWatch();
++            }
 +            return;
 +        }
+         if (FailedAtOnce(watch_.task)) { ScheduleRetry(true, model); return; }
          retry_.active = false;
          PinWatchedTask();
-     }
 diff --git a/src/games/gta6/coop_camera_bridge.inl b/src/games/gta6/coop_camera_bridge.inl
 new file mode 100644
 --- /dev/null

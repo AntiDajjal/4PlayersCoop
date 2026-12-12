@@ -1162,6 +1162,42 @@ Ref find_nearest_skin_source(Vec3 pos, float maxDist, const CanUse& canUse) {
     return best;
 }
 
+struct PendingSpawn {
+    std::unique_ptr<trainer::Trainer> sample;
+    std::uint64_t startMs = 0;
+    std::uint64_t waitingSinceMs = 0;
+    std::size_t slotId = 0;
+    int retriesLeft = 3;
+    bool slowReported = false;
+
+    coop_menu::SlotState state() const {
+        if (sample && sample->SpawnPinLost()) return coop_menu::SlotState::Untracked;
+        if (sample && (sample->SpawnUncertain() || slowReported)) return coop_menu::SlotState::Waiting;
+        return coop_menu::SlotState::Creating;
+    }
+    bool queueRetry() {
+        if (!endedWithoutActor() || retriesLeft <= 0) return false;
+        sample.reset();
+        --retriesLeft;
+        waitingSinceMs = 0;
+        slowReported = false;
+        return true;
+    }
+    bool endedWithoutActor() const {
+        return sample && !sample->SpawnUncertain() && !sample->SpawnPending() &&
+               !valid(sample->ConfirmedSpawn());
+    }
+};
+
+auto next_spawn(std::vector<PendingSpawn>& queue) {
+    // An uncertain or slow request still owns its slot. Other slots can
+    // proceed independently because each accepts only its own task result.
+    for (auto& spawn : queue) {
+        if (spawn.sample && spawn.state() == coop_menu::SlotState::Creating) return queue.end();
+    }
+    return std::find_if(queue.begin(), queue.end(), [](const PendingSpawn& spawn) { return !spawn.sample; });
+}
+
 bool start_spawn(std::unique_ptr<trainer::Trainer>& sample, Ref player, const char* tag) {
     const auto* api = shvi::api();
     if (!SHVI_API_HAS(api, script_object_unpin) || !api->script_object_pin || !api->script_object_unpin) {
@@ -2955,15 +2991,6 @@ void run(void*) {
     }
     std::uint64_t lastWinMmScanMs = now_ms();
 
-    struct PendingSpawn {
-        std::unique_ptr<trainer::Trainer> sample;
-        std::uint64_t startMs = 0;
-        std::uint64_t waitingSinceMs = 0;
-        std::size_t slotId = 0;
-        int retriesLeft = 3;
-        bool slowReported = false;
-    };
-
     std::vector<PendingSpawn> pendingSpawns;
     std::vector<CloneSlot> clones;
     std::vector<CloneSlot> corpses;
@@ -3472,8 +3499,8 @@ void run(void*) {
                         row.state = coop_menu::SlotState::Active;
                     } else if (corpse != corpses.end()) {
                         row.state = coop_menu::SlotState::Dead;
-                    } else if (find_pending_clone(slot) != pendingSpawns.end()) {
-                        row.state = coop_menu::SlotState::Creating;
+                    } else if (auto spawn = find_pending_clone(slot); spawn != pendingSpawns.end()) {
+                        row.state = spawn->state();
                     } else if (spawnFailed[slot]) {
                         row.state = coop_menu::SlotState::Failed;
                     }
@@ -4090,14 +4117,23 @@ void run(void*) {
         }
 
         for (auto it = pendingSpawns.begin(); it != pendingSpawns.end();) {
-            if (!it->sample) {
+            if (!it->sample || it->sample->SpawnPinLost()) {
                 ++it;
                 continue;
             }
             it->sample->Tick();
             const Ref confirmed = it->sample->ConfirmedSpawn();
             if (valid(confirmed)) {
-                if (!is_owned_clone(confirmed, player) || is_already_tracked(confirmed)) {
+                // Keep the confirmed result if either identity check cannot run.
+                const Ref currentPlayer = A::PLAYER_PED_ID();
+                const bool playerChecked = dispatched();
+                const bool exists = A::DOES_ENTITY_EXIST(confirmed);
+                if (!dispatched() || !playerChecked) {
+                    it->slowReported = true;
+                    ++it;
+                    continue;
+                }
+                if (!exists || same(confirmed, player) || same(confirmed, currentPlayer) || is_already_tracked(confirmed)) {
                     api->log("story_probe: clone identity check failed");
                     spawnFailed[it->slotId] = true;
                 } else {
@@ -4131,11 +4167,8 @@ void run(void*) {
                     update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
                 }
                 it = pendingSpawns.erase(it);
-            } else if (!it->sample->SpawnPending()) {
-                it->sample.reset();
-                if (it->retriesLeft > 0) {
-                    --it->retriesLeft;
-                    it->waitingSinceMs = 0;
+            } else if (it->endedWithoutActor()) {
+                if (it->queueRetry()) {
                     api->log("story_probe: spawn task ended without a clone, queued for retry");
                     ++it;
                 } else {
@@ -4152,10 +4185,8 @@ void run(void*) {
                 ++it;
             }
         }
-        // Run one creation request at a time so a spawn stays associated with its slot.
-        if (!pendingSpawns.empty() && std::none_of(pendingSpawns.begin(), pendingSpawns.end(),
-                [](const PendingSpawn& spawn) { return bool(spawn.sample); })) {
-            auto& retry = pendingSpawns.front();
+        if (auto queued = next_spawn(pendingSpawns); queued != pendingSpawns.end()) {
+            auto& retry = *queued;
             if (canWaitForPedOwner && !shvi::invoke<std::int32_t>(requestPedOwner)) {
                 if (!retry.waitingSinceMs) {
                     retry.waitingSinceMs = tNow;
@@ -4163,7 +4194,7 @@ void run(void*) {
                 } else if (tNow - retry.waitingSinceMs >= 30000) {
                     api->log("story_probe: no eligible game script for clone creation (30s)");
                     spawnFailed[retry.slotId] = true;
-                    pendingSpawns.erase(pendingSpawns.begin());
+                    pendingSpawns.erase(queued);
                     set_status("The game could not create this player here. Try again.");
                 }
             } else if (start_spawn(retry.sample, player, "queued spawn requested near player")) {
@@ -4171,7 +4202,7 @@ void run(void*) {
                 retry.slowReported = false;
             } else {
                 spawnFailed[retry.slotId] = true;
-                pendingSpawns.erase(pendingSpawns.begin());
+                pendingSpawns.erase(queued);
                 set_status("Could not retry player creation");
             }
         }
