@@ -226,6 +226,19 @@ public:
         if (view.hasClones) Button(root, "Reunite team", {Operation::Reunite});
         else root.Section("Reunite team requires another player");
 
+        if (view.cameraAvailable) {
+            Button(root, "Dynamic camera", {Operation::Camera})
+                .Tag(view.cameraSelected ? "On" : "Off", view.cameraSelected ? kTagOn : kTagMuted)
+                .Hint("Enter or Ctrl+6 toggles the dynamic camera");
+        } else {
+            root.Section("Dynamic camera unavailable");
+        }
+
+        Button(root, "Health Bars", {Operation::CycleHealthBars})
+            .Tag(coop_health::labels[static_cast<unsigned>(view.healthBars)],
+                 view.healthBars == coop_health::Mode::Off ? kTagMuted : kTagOn)
+            .Hint("Cycle OFF / HUD / Overhead / Both");
+
         auto& weapons = menu_->AddPage("Weapons & pickups");
         root.Submenu("Weapons & pickups", weapons)
             .Tag(view.clonePickupsEnabled ? (view.sharePickupsEnabled ? "Team" : "Individual") : "Off",
@@ -245,6 +258,14 @@ public:
         weapons.Section("P1 auto-aim is active with Dynamic camera");
         weapons.Section("P2-P4 always use auto-aim (Tab / LB / L1 cycles weapons)");
 
+        Button(root, "Friendly Fire", {Operation::ToggleFriendlyFire})
+            .Tag(view.friendlyFireEnabled ? "ON" : "OFF", view.friendlyFireEnabled ? kTagOn : kTagMuted)
+            .Hint("Allow damage between co-op players");
+
+        Button(root, "P2-P4 Revive", {Operation::ToggleCloneRevive})
+            .Tag(view.autoReviveClones ? "Auto" : "Manual", view.autoReviveClones ? kTagOn : kTagMuted)
+            .Hint("Auto revives fallen players after 5 seconds");
+
         auto& appearance = menu_->AddPage("Appearance borrowing [Beta]");
         root.Submenu("Appearance borrowing", appearance)
             .Tag(view.borrowingEnabled ? "Beta" : "Off", view.borrowingEnabled ? kTagDowned : kTagMuted)
@@ -255,21 +276,6 @@ public:
             {Operation::ToggleAppearance});
         appearance.Section("To test: open P2, P3 or P4 -> Change appearance (NPC)");
         appearance.Section("Enter / A confirms. Backspace / B cancels.");
-        if (view.cameraAvailable) {
-            Button(root, "Dynamic camera", {Operation::Camera})
-                .Tag(view.cameraSelected ? "On" : "Off", view.cameraSelected ? kTagOn : kTagMuted)
-                .Hint("Enter or Ctrl+6 toggles the dynamic camera");
-        } else {
-            root.Section("Dynamic camera unavailable");
-        }
-
-        Button(root, "Friendly Fire", {Operation::ToggleFriendlyFire})
-            .Tag(view.friendlyFireEnabled ? "ON" : "OFF", view.friendlyFireEnabled ? kTagOn : kTagMuted)
-            .Hint("Allow damage between co-op players");
-
-        Button(root, "P2-P4 Revive", {Operation::ToggleCloneRevive})
-            .Tag(view.autoReviveClones ? "Auto" : "Manual", view.autoReviveClones ? kTagOn : kTagMuted)
-            .Hint("Auto revives fallen players after 5 seconds");
 
         auto& testing = menu_->AddPage("Testing");
         testingRootIndex_ = static_cast<int>(root.Items().size());
@@ -291,10 +297,7 @@ public:
         } else {
             testing.Section("Requires the co-op input host");
         }
-        Button(root, "Health Bars", {Operation::CycleHealthBars})
-            .Tag(coop_health::labels[static_cast<unsigned>(view.healthBars)],
-                 view.healthBars == coop_health::Mode::Off ? kTagMuted : kTagOn)
-            .Hint("Cycle OFF / HUD / Overhead / Both");
+
         menu_->RestorePath(path);
         menu_->SetOpen(open);
     }
@@ -312,6 +315,8 @@ public:
         constexpr Color panel{13, 14, 18, 178};
         constexpr Color frame{104, 96, 90, 185};
         constexpr Color divider{255, 255, 255, 26};
+        constexpr Color rowDivider{255, 255, 255, 19};
+        constexpr Color groupDivider{255, 255, 255, 76};
         constexpr Color amber{255, 152, 41, 255};
         constexpr Color amberText{255, 192, 104, 255};
         constexpr Color muted{182, 186, 198, 255};
@@ -341,7 +346,21 @@ public:
         const float right = style.x + style.width - style.padX;
         const float headBottom = style.y + style.headerHeight;
         const float listTop = headBottom + style.subHeight;
-        const float footerTop = listTop + shown * style.itemHeight + 0.007f;
+        // Share the original root list height between rows and decorative captions.
+        struct Group { int first; const char* caption; };
+        constexpr Group groups[] = {
+            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {7, "G A M E P L A Y"}, {10, "A D V A N C E D"}
+        };
+        constexpr float groupHeight = 0.018f;
+        constexpr float groupScale = 0.22f;
+        constexpr Color groupText{muted.r, muted.g, muted.b, 195};
+        const float listHeight = shown * style.itemHeight;
+        if (isRoot && shown > 0) {
+            for (const auto& group : groups) {
+                if (group.first >= top && group.first < top + shown) style.itemHeight -= groupHeight / shown;
+            }
+        }
+        const float footerTop = listTop + listHeight + 0.007f;
         const float panelHeight = footerTop + style.footerHeight - style.y;
         const float valueRight = right - 0.020f;
 
@@ -425,13 +444,31 @@ public:
         const int cursor = menu_->Cursor();
         const Item* active = cursor >= 0 && cursor < static_cast<int>(items.size()) ? &items[cursor] : nullptr;
         const bool hasSelection = active && active->Selectable();
+        float headingsHeight = 0.0f;
         for (int row = 0; row < shown; ++row) {
             const int index = top + row;
             const Item& item = items[static_cast<std::size_t>(index)];
             const bool selected = hasSelection && index == cursor;
-            const float rowY = listTop + row * style.itemHeight;
-            const float centerY = rowY + style.itemHeight * 0.5f;
             const float labelX = left + (isRoot ? 0.028f : 0.0f);
+            float rowY = listTop + row * style.itemHeight + headingsHeight;
+            const char* heading = nullptr;
+            if (isRoot) {
+                for (const auto& group : groups) {
+                    if (group.first == index) heading = group.caption;
+                }
+            }
+            if (heading) {
+                const float mid = rowY + groupHeight * 0.5f;
+                const float lineY = mid - borderY * 0.75f;
+                const float gap = 0.006f;
+                const float after = labelX + TextWidth(heading, groupScale, font::Bold, style) + gap;
+                rect(left, lineY, labelX - gap - left, borderY * 1.5f, groupDivider);
+                text(heading, labelX, mid, groupScale, font::Bold, groupText);
+                rect(after, lineY, right - after, borderY * 1.5f, groupDivider);
+                headingsHeight += groupHeight;
+                rowY += groupHeight;
+            }
+            const float centerY = rowY + style.itemHeight * 0.5f;
             if (selected) {
                 const float x = left - 0.006f;
                 const float y = rowY + 0.002f;
@@ -454,8 +491,9 @@ public:
                                       static_cast<std::uint8_t>(92 + 108 * weight)};
                     rect(x + shadeStart + i * step, y, step, h, shade);
                 }
-            } else if (row == 0 || !hasSelection || index - 1 != cursor) {
-                rect(left, rowY, right - left, borderY, divider);
+            }
+            if (!heading && !selected && (row == 0 || !hasSelection || index - 1 != cursor)) {
+                rect(left, rowY, right - left, borderY, isRoot && row > 0 ? rowDivider : divider);
             }
 
             if (isRoot) {
@@ -490,7 +528,7 @@ public:
         }
 
         if (static_cast<int>(items.size()) > shown) {
-            const float track = shown * style.itemHeight;
+            const float track = listHeight;
             const float thumb = track * shown / items.size();
             const float thumbY = listTop + track * top / items.size();
             rect(right + 0.007f, listTop, 0.0015f, track, divider);
@@ -566,7 +604,7 @@ private:
             { "....##....", "..#....#..", ".#......#.", "..........", "#...##...#", "#...##...#", "..........", ".#......#.", "..#....#..", "....##...." }, // Friendly Fire
             { "..........", ".###..###.", "##########", "##########", ".########.", "..######..", "...####...", "....##....", "..........", ".........." }, // Health Bars
         };
-        constexpr std::array iconForRow{0, 1, 1, 1, 2, 3, 4, 5, 7, 1, 6, 8};
+        constexpr std::array iconForRow{0, 1, 1, 1, 2, 5, 8, 3, 7, 1, 4, 6};
         if (static_cast<std::size_t>(index) >= iconForRow.size()) return;
         constexpr float pixelY = 0.0022f;
         const float pixelX = pixelY / aspect;

@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Friendly Fire can be toggled from the main co-op menu during gameplay. It defaults to off and is saved in `coop.ini`.
 - P2-P4 Revive can be set to Manual or Auto from the main menu. Manual is the default and the choice is saved in `coop.ini`.
 
+### Changed
+
+- The main co-op menu now groups player controls, display options, gameplay settings and secondary features with small headings built into the separators.
+
 ### Fixed
 
 - With Friendly Fire enabled, co-op auto-aim follows a teammate's torso as they crouch, move or stand up.

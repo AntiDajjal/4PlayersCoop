@@ -573,6 +573,93 @@ void test_friendly_fire_aim() {
     skinCandidates.clear();
 }
 
+void test_main_menu_layout() {
+    using namespace shvi::ui;
+    using coop_menu::Operation;
+    const std::array<const char*, 12> labels{
+        "P1", "P2", "P3", "P4", "Reunite team", "Dynamic camera", "Health Bars",
+        "Weapons & pickups", "Friendly Fire", "P2-P4 Revive", "Appearance borrowing", "Testing"};
+    for (int clones = 0; clones <= 3; ++clones) {
+        coop_menu::View view{};
+        view.hasClones = clones != 0;
+        view.cameraAvailable = clones != 0;
+        for (int i = 0; i < clones; ++i) view.clones[i].state = coop_menu::SlotState::Active;
+        coop_menu::Menu menu;
+        menu.Update(view);
+        menu.Handle(Action::Open);
+        const int total = clones ? 12 : 10;
+        auto checkPosition = [&](int n) {
+            const auto layout = menu.Layout();
+            const auto count = std::to_string(n) + " / " + std::to_string(total);
+            expect(std::any_of(layout.begin(), layout.end(), [&](const auto& cmd) { return cmd.text == count; }),
+                   "Root counter must track selectable rows only.");
+            constexpr const char* headings[]{"P L A Y E R S", "D I S P L A Y", "G A M E P L A Y", "A D V A N C E D"};
+            constexpr int starts[]{0, 5, 7, 10};
+            int captions = 0, segments = 0, individual = 0;
+            bool footer = false;
+            for (const auto& cmd : layout) {
+                if (cmd.kind == DrawCmd::Text && cmd.scale == 0.22f) {
+                    expect(captions < 4 && cmd.text == headings[captions] && cmd.color.a < 255 &&
+                           segments == 2 * captions + 1, "Each muted heading belongs between two line segments.");
+                    ++captions;
+                }
+                if (cmd.kind != DrawCmd::Rect) continue;
+                if (cmd.color == Color{255, 255, 255, 26} && std::abs(cmd.y - 0.694f) < 0.00001f) footer = true;
+                if (cmd.color == Color{255, 255, 255, 19}) {
+                    expect(cmd.h == 0.0012f, "Individual dividers retain their original thickness.");
+                    ++individual;
+                }
+                if (cmd.color != Color{255, 255, 255, 76}) continue;
+                const int group = segments / 2;
+                expect(group < 4 && cmd.w > 0 && std::abs(cmd.h - 0.0018f) < 0.000001f &&
+                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * 0.037f + group * 0.018f)) < 0.00001f,
+                       "Split dividers must precede the correct rows.");
+                ++segments;
+            }
+            expect(individual >= 6 && individual <= 8, "Only selection may hide individual dividers.");
+            expect(captions == 4 && segments == 8 && footer, "Headings must fit inside the original list height.");
+        };
+        if (clones) {
+            const auto layout = menu.Layout();
+            auto it = layout.begin();
+            for (const auto label : labels) {
+                it = std::find_if(it, layout.end(), [&](const auto& cmd) { return cmd.text == label; });
+                expect(it != layout.end(), "Root labels must appear in the expected order.");
+                if (it == layout.end()) return;
+                ++it;
+            }
+        }
+        KeyMap keys;
+        menu.Handle(keys.Map(vk::Up));
+        checkPosition(total);
+        menu.Handle(keys.Map(vk::Down));
+        int position = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (!clones && (i == 4 || i == 5)) continue;
+            checkPosition(++position);
+            const auto command = menu.Handle(keys.Map(vk::Return));
+            if (i == 4 || i == 5 || i == 6 || i == 8 || i == 9) {
+                const auto expected = i == 4 ? Operation::Reunite : i == 5 ? Operation::Camera :
+                    i == 6 ? Operation::CycleHealthBars : i == 8 ? Operation::ToggleFriendlyFire :
+                    Operation::ToggleCloneRevive;
+                expect(command && command->operation == expected, "Root action must match the selected label.");
+            } else {
+                expect(!command && menu.IsOnTestingPage() == (i == 11), "Only Testing enables live control.");
+                view.cameraSelected = !view.cameraSelected;
+                menu.Update(view);
+                const auto page = menu.Layout();
+                expect(std::any_of(page.begin(), page.end(), [&](const auto& cmd) {
+                    return cmd.text.find("  /  " + std::string(labels[i])) != std::string::npos;
+                }), "The matching submenu must stay open after updating state.");
+                menu.Handle(keys.Map(vk::Back));
+                checkPosition(position);
+            }
+            menu.Handle(keys.Map(vk::Down));
+        }
+        checkPosition(1);
+    }
+}
+
 void test_solo_camera_and_testing() {
     using shvi::ui::Action;
     coop_menu::View view{};
@@ -581,7 +668,7 @@ void test_solo_camera_and_testing() {
     coop_menu::Menu solo;
     solo.Update(view);
     solo.Handle(Action::Open);
-    for (int i = 0; i < 6; ++i) solo.Handle(Action::Down);
+    for (int i = 0; i < 4; ++i) solo.Handle(Action::Down);
     const auto camera = solo.Handle(Action::Select);
     expect(camera && camera->operation == coop_menu::Operation::Camera, "Solo camera must be selectable.");
     CoopCamera cam{};
@@ -597,7 +684,7 @@ void test_solo_camera_and_testing() {
     view.clones[1].state = coop_menu::SlotState::Active;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 10; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 11; ++i) menu.Handle(Action::Down);
     menu.Handle(Action::Select);
     menu.Handle(Action::Down);
     const auto control = menu.Handle(Action::Select);
@@ -669,7 +756,7 @@ void test_health_bars() {
     view.hasClones = view.cameraAvailable = true;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 11; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 6; ++i) menu.Handle(Action::Down);
     PlayerIndicators players;
     std::vector<CloneSlot> clones(1);
     clones[0].actor = {4, 8};
@@ -917,6 +1004,7 @@ int main() {
     test_team_aim_pose();
     test_friendly_fire_menu();
     test_health_bars();
+    test_main_menu_layout();
     test_solo_camera_and_testing();
     test_slow_clone_creation();
     test_dead_clone();
