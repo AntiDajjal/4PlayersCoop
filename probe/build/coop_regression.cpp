@@ -1,5 +1,6 @@
 #include "../story_probe.cpp"
 
+extern "C" __declspec(dllimport) int __stdcall VirtualProtect(void*, std::size_t, unsigned long, unsigned long*);
 bool test_input_page();
 
 namespace {
@@ -246,6 +247,136 @@ void test_friendly_fire_preferences() {
     expect(!friendly_fire_on(), "An invalid Friendly Fire value must default to OFF.");
     std::filesystem::remove(path);
     std::filesystem::remove(dir);
+}
+
+void test_clone_creation_recovery() {
+    using coop_menu::SlotState;
+    RemovalMock engine;
+    removalMock = &engine;
+    engine.protagonist = {11, 1};
+    engine.actor = {12, 9};
+    engine.exists = false;
+    const Ref created{12, 7};
+    // Keep status readable while denying access to the result on the next page.
+    constexpr std::size_t pageSize = 4096; // Windows x64
+    constexpr unsigned long noAccess = 0x01, readWrite = 0x04;
+    alignas(pageSize) static unsigned char pages[2 * pageSize]{};
+    auto* resultPage = pages + pageSize;
+    auto* words = reinterpret_cast<std::uint64_t*>(resultPage - 0x28);
+    auto setTask = [&](int status, Ref actor) {
+        words[2] = std::uint64_t(status) << 16;
+        words[5] = actor.lo;
+        words[6] = actor.hi;
+    };
+    auto task = reinterpret_cast<std::uint64_t>(words);
+    std::uint32_t clock = 1000;
+    int calls = 0, pins = 0, releases = 0, pinStatus = SHVI_OK, callStatus = SHVI_OK;
+    std::uint64_t pinId = 1;
+    std::vector<PendingSpawn> queue(2);
+    auto& first = queue.front();
+    queue.back().slotId = 1;
+    auto start = [&] {
+        first.sample = std::make_unique<trainer::Trainer>();
+        auto& t = *first.sample;
+        t.settings.showStatus = false;
+        t.settings.requireSpawnTaskResult = true;
+        t.SetClock([&] { return clock; });
+        t.SetExists([](const char*) { return true; });
+        t.SetScriptCall([] { return true; }, [&](std::uint32_t, std::uint32_t, const std::uint64_t*,
+                                                 std::uint32_t, std::uint64_t* out, std::uint32_t) {
+            ++calls;
+            *out = task;
+            return callStatus;
+        });
+        t.SetPin([&](std::uint64_t object, std::uint64_t* out) {
+            expect(object == task, "Pin only the task returned by this request.");
+            ++pins;
+            *out = pinId;
+            return pinStatus;
+        }, [&](std::uint64_t id) {
+            expect(id == 1, "Release only successfully acquired pins.");
+            ++releases;
+            return SHVI_OK;
+        });
+        t.Refresh();
+        t.Tick();
+        expect(t.Activate(*t.Find("spawn.clone")), "Start clone creation.");
+    };
+    auto tick = [&] { clock += 1100; first.sample->Tick(); };
+
+    setTask(3, {});
+    start();
+    expect(next_spawn(queue) == queue.end(), "Serialize ordinary creation requests.");
+    setTask(5, created);
+    tick();
+    expect(same(first.sample->ConfirmedSpawn(), created) && !first.queueRetry() && releases == 1,
+           "Normal creation must consume its own result once.");
+
+    setTask(3, {});
+    start();
+    setTask(5, engine.actor);
+    tick();
+    expect(first.endedWithoutActor() && releases == 2 && !valid(first.sample->ConfirmedSpawn()),
+           "A terminal reference to a nonexistent actor must permit recovery.");
+    expect(first.queueRetry() && first.retriesLeft == 2, "Recover the slot using one retry.");
+    expect(next_spawn(queue) == queue.begin(), "The failed slot must be eligible for retry.");
+    setTask(3, {});
+    start();
+    setTask(5, created);
+    unsigned long old = 0;
+    expect(VirtualProtect(resultPage, pageSize, noAccess, &old) != 0, "Hide task result.");
+    tick();
+    clock += 120000;
+    tick();
+    expect(first.state() == SlotState::Waiting && !first.queueRetry() && next_spawn(queue) == queue.begin() + 1 &&
+           releases == 2 && calls == 3, "Lost observation cannot prove failure or block another slot.");
+    expect(VirtualProtect(resultPage, pageSize, readWrite, &old) != 0, "Restore task result.");
+    tick();
+    tick();
+    expect(same(first.sample->ConfirmedSpawn(), created) && releases == 3 && calls == 3 && !first.queueRetry(),
+           "A late result on retry must be adopted exactly once without a duplicate.");
+
+    for (int failure : {SHVI_E_NOT_READY, SHVI_OK}) {
+        pinStatus = failure;
+        pinId = failure == SHVI_OK ? 0 : 99;
+        setTask(3, {});
+        start();
+        const int before = calls;
+        setTask(5, created);
+        clock += 120000;
+        tick();
+        first.sample->Activate(*first.sample->Find("spawn.clone"));
+        expect(first.state() == SlotState::Untracked && !first.queueRetry() && !first.sample->SpawnPending() &&
+               next_spawn(queue) == queue.begin() + 1 && !valid(first.sample->ConfirmedSpawn()) &&
+               calls == before && releases == 3, "Failed or zero pin must never permit a second request or stale adoption.");
+    }
+    task = 0;
+    start();
+    expect(first.state() == SlotState::Untracked && pins == 5 && !first.queueRetry(),
+           "A successful call without a task cannot establish failure.");
+    callStatus = SHVI_E_NOT_READY;
+    start();
+    expect(first.sample->SpawnPending() && !first.queueRetry(), "Retry a pre-dispatch refusal.");
+    callStatus = pinStatus = SHVI_OK;
+    pinId = 1;
+    task = reinterpret_cast<std::uint64_t>(words);
+    setTask(3, {});
+    tick();
+    setTask(5, created);
+    tick();
+    expect(same(first.sample->ConfirmedSpawn(), created) && calls == 8 && releases == 4,
+           "A refused request can recover on a later tick.");
+    setTask(5, {});
+    start();
+    expect(first.sample->SpawnPending() && releases == 5, "Release a refused task before its fast retry.");
+    setTask(3, {});
+    clock += 101;
+    first.sample->Tick();
+    setTask(5, created);
+    tick();
+    expect(calls == 10 && releases == 6 && same(first.sample->ConfirmedSpawn(), created),
+           "Immediate terminal refusal must preserve the bounded fast retry.");
+    removalMock = nullptr;
 }
 
 void test_slow_clone_creation() {
@@ -1007,6 +1138,7 @@ int main() {
     test_main_menu_layout();
     test_solo_camera_and_testing();
     test_slow_clone_creation();
+    test_clone_creation_recovery();
     test_dead_clone();
     skinCandidates.resize(257, Ref{11, 30});
     skinCandidates.push_back({11, 1});

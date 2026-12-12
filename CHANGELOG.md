@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Clone creation can retry after a completed task returns no live actor. If the task becomes unreadable, its slot stays reserved while the game checks for a late result. Other slots remain available. If the task could not be retained, restart the game before reusing that slot to avoid a duplicate clone.
+
 - With Friendly Fire enabled, co-op auto-aim follows a teammate's torso as they crouch, move or stand up.
 - P1 releases the aiming pose when changing equipment and retries an unconfirmed aim request. Binoculars keep their normal controls.
 - Co-op auto-aim skips animals and ranks NPCs and teammates by the same angle and distance rules when Friendly Fire is on. Switching sideways no longer skips NPCs, and holding the right stick switches only once.

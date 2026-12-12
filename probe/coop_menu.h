@@ -24,7 +24,7 @@ enum class Operation {
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars
 };
-enum class SlotState { Empty, Creating, Active, Dead, Removing, Failed };
+enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
 struct Command {
     Operation operation;
@@ -151,10 +151,12 @@ public:
                 slot.state == SlotState::Active ? "Active" :
                 slot.state == SlotState::Dead ? "Dead" :
                 slot.state == SlotState::Creating ? "Creating..." :
+                slot.state == SlotState::Waiting ? "Waiting for task" :
+                slot.state == SlotState::Untracked ? "Restart required" :
                 slot.state == SlotState::Failed ? "Creation failed" : "Not created";
             const shvi::ui::Color stateColor =
-                slot.state == SlotState::Creating || slot.state == SlotState::Removing ? kTagCreating :
-                slot.state == SlotState::Failed || slot.removalFailed ? kTagFailed :
+                slot.state == SlotState::Creating || slot.state == SlotState::Waiting || slot.state == SlotState::Removing ? kTagCreating :
+                slot.state == SlotState::Failed || slot.state == SlotState::Untracked || slot.removalFailed ? kTagFailed :
                 slot.state == SlotState::Active ? kTagActive :
                 slot.state == SlotState::Dead ? kTagDowned : kTagMuted;
             root.Submenu(name, page).Tag(state, stateColor);
@@ -208,6 +210,12 @@ public:
                     }
                     break;
                 }
+                case SlotState::Waiting:
+                    page.Section("Still checking the original request");
+                    break;
+                case SlotState::Untracked:
+                    page.Section("Restart the game before retrying");
+                    break;
                 case SlotState::Creating:
                     page.Section("Creating...");
                     break;
