@@ -8,7 +8,9 @@ Experience GTA VI Story Mode with up to three friends through shared-screen coop
 
 ![Shared-screen co-op in GTA VI Story Mode](docs/GTAVI-Coop-Image1.jpg)
 
-[More gameplay](docs/GTAVI-Coop-Image2.jpg) · [Four-player preview](docs/GTAVI-Coop-Image3.jpg) · [Video review](https://www.youtube.com/watch?v=LuQS2LR_EJQ)
+[More gameplay](docs/GTAVI-Coop-Image2.jpg) · [v1.1.0 Mod Menu](docs/GTAVI-Coop-Image3.jpg) · [v1.0.0 gameplay demo on YouTube](https://www.youtube.com/watch?v=LuQS2LR_EJQ)
+
+Version 1.1.0 adds configurable Friendly Fire, improves the Mod Menu layout and fixes device assignment issues. See the [changelog](CHANGELOG.md) for details.
 
 ## Features
 
