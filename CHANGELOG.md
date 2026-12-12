@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- P2-P4 can hold the right mouse button or C and press Q for the previous target or E for the next, on foot or as passengers. Each press switches once using the controller's target order, sticky lock and Friendly Fire rules. E still interacts outside aim and prioritizes escaping grabs.
 - Health Bars displays individual P1-P4 health in both the side HUD and the overhead tags by default. Switch modes or turn bars off from the co-op menu. The choice is saved in `coop.ini`.
 - Dynamic Camera can be enabled for solo play. Testing in the standard co-op launcher lets the main device control an active clone.
 - Friendly Fire can be toggled from the main co-op menu during gameplay. It defaults to off and is saved in `coop.ini`.
@@ -19,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Assigning the keyboard and mouse to P2-P4 now excludes P1 in the same frame, including after shortcut changes and clone creation. The launcher checks the LARP executable to prevent duplicate input from a mismatched host.
 - **M-04** A player’s device becomes available again when their actor or body disappears. Revivable players and pending spawns keep their assignments.
 - **M-05** Ctrl+7/8/9 now respect reserved devices and save assignments just like the co-op menu. Testing still transfers control temporarily.
 

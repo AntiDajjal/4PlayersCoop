@@ -284,6 +284,7 @@ struct CloneInput {
     bool jumpPressed = false;
     bool vehTogglePressed = false;
     bool interactPressed = false;
+    int manualSwitchDir = 0;
     bool accel = false;
     bool reverse = false;
     bool steerLeft = false;
@@ -490,6 +491,10 @@ InputDevice demo_device(std::size_t slotId, std::size_t target, InputDevice prim
         }
     }
     return InputDevice::None;
+}
+
+InputDevice clone_gameplay_device(const CloneSlot& clone, std::size_t testingTarget, InputDevice primary) {
+    return testingTarget == clone.slotId + 1 ? primary : clone.device;
 }
 
 bool set_demo_target(std::size_t target) {
@@ -1318,12 +1323,41 @@ InputDevice cycle_device_for_clone(const CloneSlot& clone, CanAssign canAssign) 
     return clone.device;
 }
 
+struct CloneKeyboardEdges {
+    bool qHeld = false, eHeld = false;
+
+    template<class Down>
+    CloneInput sample(Down down) {
+        // Track physical presses even across aim, shortcut and menu transitions.
+        const bool q = down('Q'), e = down('E');
+        const bool previous = q && !qHeld, next = e && !eHeld;
+        qHeld = q;
+        eHeld = e;
+        CloneInput in{};
+        if (down(kVkCtrl)) return in;
+        in.aim = down(kVkRButton) || down(kVkC);
+        if (in.aim) in.manualSwitchDir = next ? 1 : previous ? -1 : 0;
+        else in.interactPressed = next;
+        return in;
+    }
+};
+
+bool clone_break_free_requested(CloneInput& in, bool underAttack, bool nearby) {
+    // Aiming E can escape a grab, but proximity alone must not consume a switch.
+    if (underAttack && in.manualSwitchDir == 1) {
+        in.manualSwitchDir = 0;
+        return true;
+    }
+    return (underAttack && in.jumpPressed) || (in.interactPressed && (underAttack || nearby));
+}
+
 CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], const bool padConnected[4],
                              const WinMmPadInfo winmm[kMaxWinMmPads],
                              bool prevJump[static_cast<int>(InputDevice::Count)],
                              bool prevVehToggle[static_cast<int>(InputDevice::Count)],
                              bool prevWeaponCycle[static_cast<int>(InputDevice::Count)],
-                             bool prevInteract[static_cast<int>(InputDevice::Count)] = nullptr) {
+                             bool prevInteract[static_cast<int>(InputDevice::Count)] = nullptr,
+                             CloneInput keyboard = {}) {
     CloneInput in{};
     int dIdx = static_cast<int>(dev);
     bool jumpDown = false;
@@ -1347,7 +1381,8 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
         in.steer      = in.moveRight;
         in.walk       = al;
         in.sprint     = sh;
-        in.aim        = !ctrl && (key_down(kVkRButton) || key_down(kVkC));
+        in.aim        = keyboard.aim;
+        in.manualSwitchDir = keyboard.manualSwitchDir;
         in.fire       = !ctrl && (key_down(kVkLButton) || key_down(kVkG));
         in.accel      = w;
         in.reverse    = s;
@@ -1358,7 +1393,6 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
         jumpDown      = sp;
         vehDown       = !ctrl && key_down(kVkF);
         wpnDown       = !ctrl && key_down(kVkTab);
-        interactDown  = !ctrl && key_down('E');
     } else if (dev == InputDevice::Pad0 || dev == InputDevice::Pad1 ||
                dev == InputDevice::Pad2 || dev == InputDevice::Pad3) {
         const int slot = dev == InputDevice::Pad0 ? 0 : dIdx - 1;
@@ -1426,7 +1460,9 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
     in.jumpPressed        = jumpDown && !prevJump[dIdx];
     in.vehTogglePressed   = vehDown && !prevVehToggle[dIdx];
     in.weaponCyclePressed = wpnDown && !prevWeaponCycle[dIdx];
-    if (prevInteract) {
+    if (dev == InputDevice::Keyboard) {
+        in.interactPressed = keyboard.interactPressed;
+    } else if (prevInteract) {
         in.interactPressed = interactDown && !prevInteract[dIdx];
         prevInteract[dIdx] = interactDown;
     } else {
@@ -1611,12 +1647,20 @@ bool keyboard_gameplay_active(const IsDown& isDown) {
     return std::any_of(std::begin(keys), std::end(keys), isDown);
 }
 
+InputDevice protagonist_gameplay_device(InputDevice primary, bool keyboardAvailable, bool usingKeyboard) {
+    if (keyboardAvailable && usingKeyboard) return InputDevice::Keyboard;
+    if (!keyboardAvailable && primary == InputDevice::Keyboard) return InputDevice::None;
+    return primary;
+}
+
 coop_input::Route protagonist_route(InputDevice primary, bool soloAutomatic, bool keyboardAvailable,
-                                    bool usingKeyboard) {
+                                    bool usingKeyboard, bool blocked = false) {
     using coop_input::Route;
+    if (blocked) return Route::Muted;
     if (soloAutomatic) return Route::Legacy;
-    if (keyboardAvailable && (primary == InputDevice::Keyboard || usingKeyboard)) return Route::Keyboard;
-    const auto slot = std::find(kControllerSlots.begin(), kControllerSlots.end(), primary);
+    const auto active = protagonist_gameplay_device(primary, keyboardAvailable, usingKeyboard);
+    if (active == InputDevice::Keyboard) return Route::Keyboard;
+    const auto slot = std::find(kControllerSlots.begin(), kControllerSlots.end(), active);
     if (slot == kControllerSlots.end()) return Route::Muted;
     return static_cast<Route>(static_cast<std::uint32_t>(Route::Controller1) + (slot - kControllerSlots.begin()));
 }
@@ -3060,6 +3104,7 @@ void run(void*) {
     bool prevVehToggle[static_cast<int>(InputDevice::Count)]{};
     bool prevWeaponCycle[static_cast<int>(InputDevice::Count)]{};
     bool prevInteract[static_cast<int>(InputDevice::Count)]{};
+    CloneKeyboardEdges cloneKeys;
     PassengerEntry passengerEntry;
     bool primaryEnterWasDown = false;
     const bool legacyDemo = g_demoEnabled && !menuAvailable;
@@ -3878,25 +3923,6 @@ void run(void*) {
                 }
             }
         }
-        if (hostRouting) {
-            const bool keyboardAvailable = !device_in_use(clones, InputDevice::Keyboard);
-            const bool gameplayBlocked = menuBlocksGameplay || g_demoTarget;
-            if (!keyboardAvailable) {
-                autoProtUsesKeyboard = false;
-            } else if (!gameplayBlocked && !appearanceRequest && coop_input::GameHasFocus()) {
-                if (pad_gameplay_active(primaryPad, padStates, padConnected)) {
-                    autoProtUsesKeyboard = false;
-                } else if (keyboard_gameplay_active(key_down)) {
-                    autoProtUsesKeyboard = true;
-                }
-            }
-
-            const bool soloAutomatic = clones.empty() && protagonistDevice == InputDevice::None &&
-                retainedProtagonistDevice == InputDevice::None;
-            inputBridge.SetRoute(gameplayBlocked ? coop_input::Route::Muted :
-                protagonist_route(primaryPad, soloAutomatic, keyboardAvailable, autoProtUsesKeyboard));
-        }
-
         // Host-only device reassignment per clone (Ctrl+7 -> C1, Ctrl+8 -> C2, Ctrl+9 -> C3)
         std::atomic<bool>* cycleReqs[3] = {&g_reqCycleDev1, &g_reqCycleDev2, &g_reqCycleDev3};
         for (int idx = 0; idx < 3; ++idx) {
@@ -4224,6 +4250,26 @@ void run(void*) {
                 pendingSpawns.erase(queued);
                 set_status("Could not retry player creation");
             }
+        }
+
+        // Publish ownership after hotkeys and confirmed spawns, before either player reads gameplay input.
+        const bool keyboardAvailable = !device_in_use(clones, InputDevice::Keyboard);
+        if (hostRouting) {
+            const bool gameplayBlocked = menuBlocksGameplay || g_demoTarget;
+            if (!keyboardAvailable) {
+                autoProtUsesKeyboard = false;
+            } else if (!gameplayBlocked && !appearanceRequest && coop_input::GameHasFocus()) {
+                if (pad_gameplay_active(primaryPad, padStates, padConnected)) {
+                    autoProtUsesKeyboard = false;
+                } else if (keyboard_gameplay_active(key_down)) {
+                    autoProtUsesKeyboard = true;
+                }
+            }
+
+            const bool soloAutomatic = clones.empty() && protagonistDevice == InputDevice::None &&
+                retainedProtagonistDevice == InputDevice::None;
+            inputBridge.SetRoute(protagonist_route(primaryPad, soloAutomatic, keyboardAvailable,
+                                                   autoProtUsesKeyboard, gameplayBlocked));
         }
 
         const bool manualBring = g_reqBring.exchange(false);
@@ -4586,8 +4632,7 @@ void run(void*) {
             float pStickR = 0.0f, pStickU = 0.0f;
             bool pAimInput = false;
             bool pFireInput = false;
-            const InputDevice protActiveDev = (autoProtUsesKeyboard || primaryPad == InputDevice::Keyboard)
-                ? InputDevice::Keyboard : primaryPad;
+            const auto protActiveDev = protagonist_gameplay_device(primaryPad, keyboardAvailable, autoProtUsesKeyboard);
             protCombat.usingKeyboard = (protActiveDev == InputDevice::Keyboard);
             bool switchLeftDown = false, switchRightDown = false;
             if (protActiveDev == InputDevice::Keyboard) {
@@ -4737,6 +4782,7 @@ void run(void*) {
             A::DISABLE_PLAYER_FIRING(static_cast<std::uint64_t>(A::GET_PLAYER_INDEX()), true);
         }
 
+        const auto keyboardInput = cloneKeys.sample(key_down);
         for (std::size_t i = 0; i < clones.size(); ++i) {
             auto& c = clones[i];
 
@@ -4794,12 +4840,14 @@ void run(void*) {
 
             const InputDevice device = legacyDemo
                 ? demo_device(c.slotId, g_demoTarget, primaryPad, clones)
-                : g_demoTarget == c.slotId + 1 ? primaryPad : c.device;
+                : clone_gameplay_device(c, g_demoTarget, primaryPad);
             CloneInput in = menuBlocksGameplay || device == InputDevice::None ? CloneInput{} :
-                read_device_input(device, padStates, padConnected, winmmPads, prevJump, prevVehToggle, prevWeaponCycle, prevInteract);
+                read_device_input(device, padStates, padConnected, winmmPads, prevJump, prevVehToggle,
+                                  prevWeaponCycle, prevInteract, keyboardInput);
             if (appearanceRequest && device == InputDevice::Keyboard) {
                 in.aim = false;
                 in.fire = false;
+                in.manualSwitchDir = 0;
             }
             // Never let native AI start autonomous combat or fleeing on a clone when its player isn't aiming/firing
             if (!inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
@@ -4817,14 +4865,13 @@ void run(void*) {
                 const bool cloneRagdoll = hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor);
                 const bool cloneInMelee = hasInMelee && A::IS_PED_IN_MELEE_COMBAT(c.actor);
                 Ref closeAttacker{};
-                if (cloneRagdoll || cloneInMelee || in.jumpPressed || in.interactPressed) {
+                if (cloneRagdoll || cloneInMelee || in.jumpPressed || in.interactPressed || in.manualSwitchDir == 1) {
                     closeAttacker = find_combat_target(c.actor, cpos, camFx, camFy, 2.4f,
                                                       player, clones, hasIsDead, false, {}, false);
                 }
                 c.underCloseAttack = cloneRagdoll || cloneInMelee ||
                     (valid(closeAttacker) && hasHumanPed && !A::IS_PED_HUMAN(closeAttacker));
-                const bool breakFreeRequested = (c.underCloseAttack && (in.jumpPressed || in.interactPressed)) ||
-                    (in.interactPressed && valid(closeAttacker));
+                const bool breakFreeRequested = clone_break_free_requested(in, c.underCloseAttack, valid(closeAttacker));
                 if (breakFreeRequested && (tNow - c.lastBreakFreeMs >= 450)) {
                     c.lastBreakFreeMs = tNow;
                     if (hasClearTaskImm) A::CLEAR_PED_TASKS_IMMEDIATELY(c.actor, true, true);
@@ -5067,7 +5114,7 @@ void run(void*) {
                                     c.lastAimLock, c.aimStickHeld, c.actor, cpos,
                                     in.aimRight, in.aimUp, camFx, camFy, camRx, camRy,
                                     45.0f, player, clones, hasForward, hasIsDead, friendlyFireEnabled,
-                                    hasHumanPed, aimDx, aimDy);
+                                    hasHumanPed, aimDx, aimDy, in.manualSwitchDir);
                                 Vec3 aimPos{cpos.x + aimDx * 25.0f, cpos.y + aimDy * 25.0f, cpos.z + 0.4f};
                                 if (valid(target)) {
                                     Vec3 tp = target_aim_point(target);
@@ -5110,7 +5157,8 @@ void run(void*) {
                 const Ref target = update_aim_lock(
                     c.lastAimLock, c.aimStickHeld, c.actor, cpos,
                     in.aimRight, in.aimUp, camFx, camFy, camRx, camRy,
-                    42.0f, player, clones, hasForward, hasIsDead, friendlyFireEnabled, hasHumanPed, aimDx, aimDy);
+                    42.0f, player, clones, hasForward, hasIsDead, friendlyFireEnabled, hasHumanPed,
+                    aimDx, aimDy, in.manualSwitchDir);
                 Vec3 aimPos{cpos.x + aimDx * 25.0f, cpos.y + aimDy * 25.0f, cpos.z + 0.45f};
                 if (valid(target)) {
                     Vec3 tp = target_aim_point(target);

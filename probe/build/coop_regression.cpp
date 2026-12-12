@@ -544,6 +544,14 @@ void test_device_recovery() {
     clones.front().actor = engine.actor;
     prune();
     expect(clones.empty() && available(0, next), "A vanished live player releases its controller too.");
+    prefs = {};
+    expect(set_clone_preference(prefs, 1, {D::Keyboard, false}, D::Pad0, true),
+           "Save a permanent P3 keyboard assignment.");
+    saved = {};
+    read_input_preferences(primary, saved);
+    expect(primary == D::Pad0 && !saved[1].autoAssignDevice && saved[1].device == D::Keyboard &&
+           !can_assign_device(0, D::Keyboard, clones, saved, connected, joy, primary),
+           "Reloading P3's keyboard must keep it reserved even before P3 spawns.");
     removalMock = nullptr;
     expect(!_wputenv_s(L"LARP_DATA_DIR", previous.c_str()), "Restore the data directory.");
     std::filesystem::remove(dir / "coop-input.cfg");
@@ -783,6 +791,49 @@ void test_friendly_fire_aim() {
            "A second flick must leave the clone and select the NPC in the same direction.");
     expect(same(switch_aim_target_directional(nearbyNpc, -1, protagonist, origin, 1, 0, 40,
                 protagonist, clones, true, false), npc), "Manual cycling must skip animals.");
+    for (float range : {42.f, 45.f}) {
+        CloneKeyboardEdges keys;
+        XInputState pads[4]{};
+        bool connected[4]{};
+        WinMmPadInfo joy[kMaxWinMmPads]{};
+        constexpr int count = static_cast<int>(InputDevice::Count);
+        bool jump[count]{}, vehicle[count]{}, weaponCycle[count]{}, interaction[count]{};
+        auto press = [&](std::initializer_list<int> down) {
+            const auto frame = keys.sample([&](int vk) { return std::find(down.begin(), down.end(), vk) != down.end(); });
+            return read_device_input(InputDevice::Keyboard, pads, connected, joy, jump, vehicle,
+                                     weaponCycle, interaction, frame);
+        };
+        auto cycle = [&](CloneInput in, bool ff) {
+            return update_aim_lock(lock, stickHeld, clone, origin, in.aimRight, in.aimUp, 0, 1, 1, 0,
+                                   range, protagonist, clones, false, true, ff, true, dx, dy, in.manualSwitchDir);
+        };
+        lock = nearbyNpc;
+        auto e = press({kVkRButton, 'E'});
+        expect(e.aim && !e.interactPressed && !clone_break_free_requested(e, false, true) &&
+               same(cycle(e, true), protagonist), "Aiming E selects the next teammate without interacting.");
+        expect(same(cycle(press({kVkRButton, 'E'}), true), protagonist) && !press({'E'}).interactPressed,
+               "Holding E keeps the lock and releasing aim must not trigger pickup.");
+        expect(same(cycle(press({kVkRButton, 'Q'}), true), nearbyNpc) &&
+               same(cycle(press({kVkRButton, 'Q'}), true), nearbyNpc),
+               "Q selects the previous NPC once per press.");
+        expect(same(cycle(press({kVkC, 'E'}), false), npc),
+               "Alternate aim with Friendly Fire off skips teammates.");
+        press({});
+        auto interact = press({'E'});
+        expect(interact.interactPressed && !interact.manualSwitchDir &&
+               clone_break_free_requested(interact, false, true) && !press({'E'}).interactPressed &&
+               !press({kVkRButton, 'E'}).manualSwitchDir, "Interaction stays on the original E edge.");
+        press({});
+        auto grab = press({kVkRButton, 'E'});
+        expect(clone_break_free_requested(grab, true, false) && !grab.manualSwitchDir && !grab.interactPressed,
+               "Escaping a grab consumes aiming E even during the cooldown.");
+        press({});
+        auto shortcut = press({kVkCtrl, kVkRButton, 'E'});
+        expect(!shortcut.aim && !shortcut.interactPressed && !shortcut.manualSwitchDir &&
+               !press({kVkRButton, 'E'}).manualSwitchDir, "Releasing Ctrl must not synthesize E.");
+        expect(!press({'Q'}).manualSwitchDir && !press({'Q', kVkRButton}).manualSwitchDir,
+               "Q held before aiming must not switch.");
+    }
     animal = {};
     skinCandidates = {protagonist, clone, npc};
     deadPed = protagonist;
@@ -1130,6 +1181,33 @@ void test_protagonist_input() {
            "An active clone's keyboard must never also feed the protagonist.");
     expect(protagonist_route(InputDevice::Pad1, false, true, true) == Route::Keyboard,
            "The protagonist must regain keyboard input when the keyboard clone is gone.");
+
+    using D = InputDevice;
+    std::vector<CloneSlot> team(kMaxClones);
+    for (std::size_t i = 0; i < team.size(); ++i) team[i].slotId = i;
+    for (const int key : {kVkW, kVkRButton, kVkLButton, int('Q'), int('E')}) {
+        const bool active = keyboard_gameplay_active([key](int vk) { return vk == key; });
+        expect(active, "Exercise a key or mouse button that could otherwise activate P1.");
+        for (auto& owner : team) {
+            owner.device = D::Keyboard;
+            const bool free = !device_in_use(team, D::Keyboard);
+            expect(protagonist_route(D::Pad0, false, free, active) == Route::Controller1 &&
+                   protagonist_gameplay_device(D::Pad0, free, active) == D::Pad0 &&
+                   protagonist_gameplay_device(D::Keyboard, free, active) == D::None,
+                   "A clone taking the keyboard must immediately exclude native and custom P1 input.");
+            for (const auto& c : team)
+                expect((clone_gameplay_device(c, 0, D::Pad0) == D::Keyboard) == (&c == &owner),
+                       "Only the permanently assigned clone may read the keyboard and mouse.");
+            owner.device = D::None;
+        }
+        for (std::size_t target : {1u, 2u, 3u, 0u}) {
+            expect(protagonist_route(D::Keyboard, false, true, active, target != 0) ==
+                   (target ? Route::Muted : Route::Keyboard), "Testing must mute P1 until control returns.");
+            for (const auto& c : team)
+                expect((clone_gameplay_device(c, target, D::Keyboard) == D::Keyboard) == (target == c.slotId + 1) &&
+                       c.device == D::None, "Testing transfers only the main device without saving it.");
+        }
+    }
 }
 
 void test_clone_removal() {
