@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shvi/vi_ui.hpp>
+#include "coop_health.h"
 
 #include <array>
 #include <cmath>
@@ -21,7 +22,7 @@ enum class Operation {
     Create, Remove, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
-    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive
+    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars
 };
 enum class SlotState { Empty, Creating, Active, Dead, Removing, Failed };
 
@@ -85,6 +86,7 @@ struct View {
     bool aimAvailable = false;
     bool clonePickupsEnabled = true;
     bool sharePickupsEnabled = true;
+    coop_health::Mode healthBars = coop_health::kDefaultMode;
     bool friendlyFireEnabled = false;
     bool autoReviveClones = false;
     bool testingEnabled = false;
@@ -98,6 +100,7 @@ struct View {
             borrowingEnabled == other.borrowingEnabled && aimAvailable == other.aimAvailable &&
             clonePickupsEnabled == other.clonePickupsEnabled &&
             sharePickupsEnabled == other.sharePickupsEnabled &&
+            healthBars == other.healthBars &&
             friendlyFireEnabled == other.friendlyFireEnabled &&
             autoReviveClones == other.autoReviveClones &&
             testingEnabled == other.testingEnabled && testingAvailable == other.testingAvailable &&
@@ -288,6 +291,10 @@ public:
         } else {
             testing.Section("Requires the co-op input host");
         }
+        Button(root, "Health Bars", {Operation::CycleHealthBars})
+            .Tag(coop_health::labels[static_cast<unsigned>(view.healthBars)],
+                 view.healthBars == coop_health::Mode::Off ? kTagMuted : kTagOn)
+            .Hint("Cycle OFF / HUD / Overhead / Both");
         menu_->RestorePath(path);
         menu_->SetOpen(open);
     }
@@ -557,8 +564,9 @@ private:
             { "..........", "...####...", "###....###", "#........#", "#...##...#", "#..#..#..#", "#..#..#..#", "#...##...#", "##########", ".........." }, // Camera
             { "...####...", "....##....", "....##....", "....##....", "...#..#...", "..#....#..", ".#......#.", "#..####..#", "#........#", ".########." }, // Testing
             { "....##....", "..#....#..", ".#......#.", "..........", "#...##...#", "#...##...#", "..........", ".#......#.", "..#....#..", "....##...." }, // Friendly Fire
+            { "..........", ".###..###.", "##########", "##########", ".########.", "..######..", "...####...", "....##....", "..........", ".........." }, // Health Bars
         };
-        constexpr std::array iconForRow{0, 1, 1, 1, 2, 3, 4, 5, 7, 1, 6};
+        constexpr std::array iconForRow{0, 1, 1, 1, 2, 3, 4, 5, 7, 1, 6, 8};
         if (static_cast<std::size_t>(index) >= iconForRow.size()) return;
         constexpr float pixelY = 0.0022f;
         const float pixelX = pixelY / aspect;

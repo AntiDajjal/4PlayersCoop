@@ -18,6 +18,7 @@ int muzzleIndex = 4;
 int passengers = 3;
 int unavailableSeat = -2;
 Ref deadPed{};
+int healthReads = 0, maxReads = 0;
 
 struct DamageCall {
     Ref actor;
@@ -66,7 +67,13 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
-    if (hash == shvi_engine_hash("IS_PED_HUMAN")) {
+    if (hash == shvi_engine_hash("GET_ENTITY_HEALTH")) {
+        ++healthReads;
+        result[0] = 100;
+    } else if (hash == shvi_engine_hash("GET_ENTITY_MAX_HEALTH")) {
+        ++maxReads;
+        result[0] = args.at(0) == 4 ? 400 : 200;
+    } else if (hash == shvi_engine_hash("IS_PED_HUMAN")) {
         result[0] = !same({args.at(0), args.at(1)}, animal);
     } else if (hash == shvi_engine_hash("IS_PLAYER_FREE_AIMING")) {
         result[0] = freeAimConfirmed;
@@ -568,6 +575,146 @@ void test_friendly_fire_menu() {
            "Controller A must select the same Friendly Fire toggle after refreshing the menu.");
 }
 
+void test_health_bars() {
+    using namespace coop_health;
+    using shvi::ui::Action;
+    const auto dir = std::filesystem::current_path() / ("health-regression-" + std::to_string(now_ms()));
+    expect(std::filesystem::create_directory(dir), "Create isolated health preferences.");
+    const auto path = dir / "coop.ini";
+    expect(load_health_bars(path) == Mode::Both, "Missing config defaults to Both.");
+    std::ofstream(path) << "friendly_fire = on\nclone_revive = auto\n";
+    expect(load_health_bars(path) == Mode::Both && parse("bogus") == Mode::Both, "Legacy and invalid default to Both.");
+
+    coop_menu::Menu menu;
+    coop_menu::View view{};
+    view.hasClones = view.cameraAvailable = true;
+    menu.Update(view);
+    menu.Handle(Action::Open);
+    for (int i = 0; i < 11; ++i) menu.Handle(Action::Down);
+    PlayerIndicators players;
+    std::vector<CloneSlot> clones(1);
+    clones[0].actor = {4, 8};
+    clones[0].slotId = 2;
+    const Ref player{1, 7};
+    shvi::ui::InputQueue keyboard(shvi::ui::KeyMap{{}});
+    GamepadMenuPoller poller;
+    XInputState pads[4]{};
+    const bool connected[4]{true};
+    WinMmPadInfo joy[kMaxWinMmPads]{};
+    int tick = 1000;
+    for (const auto mode : {Mode::Both, Mode::Off, Mode::Hud, Mode::Overhead}) {
+        const auto index = static_cast<unsigned>(mode);
+        const auto layout = menu.Layout();
+        const auto shows = [&](std::string_view text) {
+            return std::any_of(layout.begin(), layout.end(), [&](const auto& cmd) { return cmd.text == text; });
+        };
+        expect(view.healthBars == mode && shows("Health Bars") && shows(labels[index]), "Live menu mode.");
+        expect(save_coop_setting(path, "health_bars", keys[index]) && load_health_bars(path) == mode &&
+               coop_setting_is(path, "friendly_fire", "on") && coop_setting_is(path, "clone_revive", "auto"),
+               "All modes round-trip alongside gameplay settings.");
+        healthReads = maxReads = 0;
+        players.refresh(player, false, clones, {true}, mode != Mode::Off, .033f);
+        expect(healthReads == (mode == Mode::Off ? 0 : 2) && maxReads == healthReads, "One pair per actor or none.");
+        shvi::ui::DrawList draw;
+        if (hud(mode)) append_health_hud(draw, players);
+        if (mode == Mode::Hud || mode == Mode::Both) {
+            expect(draw.size() == 10 && draw[1].text == "P1" && draw[4].text == "50%" &&
+                   draw[6].text == "P4" && draw[9].text == "25%", "Compact HUD uses permanent slots and real maxima.");
+        } else expect(draw.empty(), "No HUD in Overhead or OFF.");
+        draw.clear();
+        const auto& slot = players.slots[3];
+        expect(slot.inVehicle && same(slot.actor, clones[0].actor), "Vehicle state follows the actor.");
+        append_badge(draw, .5f, .5f, kPlayerColors[3], "P4", slot.gauge, mode);
+        const bool bar = mode == Mode::Both || mode == Mode::Overhead;
+        expect(draw.size() == (bar ? 7 : 4) && draw.back().text == "P4", "Only overhead modes extend the open-menu tag.");
+        if (bar) expect(draw[3].y > draw[0].y + draw[0].h && draw[4].w == draw[3].w * .25f, "Fill below badge.");
+        expect(healthReads == (mode == Mode::Off ? 0 : 2) && maxReads == healthReads, "Rendering never samples health.");
+
+        pads[0].Gamepad.wButtons = index % 2 ? kXInputA : 0;
+        const auto event = poller.poll(pads, connected, joy, tick += 300);
+        if (!event.select) shvi::ui::InputQueue::OnKey(shvi::ui::vk::Return, 1, &keyboard);
+        expect(event.select == (index % 2 == 1), "Controller selects alternating modes.");
+        const auto command = menu.Handle(event.select ? Action::Select : keyboard.Pop());
+        expect(command && command->operation == coop_menu::Operation::CycleHealthBars, "Select cycles without closing.");
+        view.healthBars = next(mode);
+        menu.Update(view);
+    }
+    expect(view.healthBars == Mode::Both, "A full cycle returns to Both.");
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+    for (int i = 0; i < 20; ++i) {
+        clones[0].removalDeadlineMs = 0;
+        players.refresh(player, false, clones, {}, true, .033f);
+        expect(players.slots[3].gauge.fill == .25f, "Recreated slot starts at current health.");
+        clones[0].removalDeadlineMs = 1;
+        players.refresh(player, false, clones, {}, true, .033f);
+        expect(!valid(players.slots[0].actor) && !valid(players.slots[3].actor), "Last removal hides P1 too.");
+    }
+    clones.resize(3);
+    clones[0].removalDeadlineMs = 0;
+    clones[1].actor = {2, 9};
+    clones[1].slotId = 0;
+    clones[2].actor = {3, 10};
+    clones[2].slotId = 1;
+    const std::vector<bool> vehicles{false, true, false};
+    shvi::ui::DrawList frame;
+    frame.reserve(64);
+    const auto capacity = frame.capacity();
+    const auto start = std::chrono::steady_clock::now();
+    healthReads = maxReads = 0;
+    constexpr int frames = 10000;
+    for (int n = 0; n < frames; ++n) {
+        players.refresh(player, false, clones, vehicles, true, .033f);
+        frame.clear();
+        append_health_hud(frame, players);
+        for (std::size_t i = 0; i < players.slots.size(); ++i) {
+            const auto& slot = players.slots[i];
+            append_badge(frame, .2f * (i + 1), .5f, kPlayerColors[i], coop_menu::kPlayerTags[i],
+                         slot.gauge, Mode::Both);
+        }
+    }
+    const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+    std::printf("Four players, Both (mock natives, CPU only): %.2f us/frame over %d frames\n",
+                elapsed.count() / frames, frames);
+    expect(healthReads == 4 * frames && maxReads == healthReads && frame.size() == 48 &&
+           frame.capacity() == capacity, "Four players share samples and reuse the draw buffer.");
+    expect(frame[6].text == "P2" && frame[11].text == "P3" && frame[16].text == "P4" &&
+           players.slots[1].inVehicle, "Creation order and vehicles cannot reorder the HUD.");
+    struct Size { int w, h; };
+    for (auto size : {Size{1280, 720}, Size{1920, 1080}, Size{3440, 1440}, Size{1024, 768}, Size{3840, 2160}}) {
+        for (std::size_t i = 0; i < frame.size(); ++i) {
+            const auto& cmd = frame[i];
+            expect(std::floor(cmd.x * size.w) >= 0 && std::ceil((cmd.x + cmd.w) * size.w) <= size.w &&
+                   std::floor(cmd.y * size.h) >= 0 && std::ceil((cmd.y + cmd.h) * size.h) <= size.h,
+                   "Draw geometry fits the viewport.");
+            if (i < 20) {
+                expect(cmd.x >= .83f && cmd.x + cmd.w <= .971f && cmd.y >= .27f && cmd.y + cmd.h < .40f,
+                       "HUD stays in the right margin below the counters and clears the center and menu.");
+            }
+            if (cmd.kind == shvi::ui::DrawCmd::Rect)
+                expect(cmd.h * size.h >= 1, "Rectangles remain visible at low resolutions.");
+        }
+    }
+    Gauge gauge;
+    gauge.update(200, 200, .033f, true);
+    gauge.update(50, 200, .033f, false);
+    expect(gauge.fraction == .25f && gauge.fill > .25f && gauge.fill < .7f, "Smooth damage with immediate percentage.");
+    gauge.update(200, 200, .033f, false);
+    expect(gauge.fill > .7f && gauge.fill < 1.f, "Smooth healing.");
+    gauge.update(-1, 200, .033f, false);
+    expect(gauge.fill == 0, "Dead health clamps immediately.");
+    gauge.update(80, 200, .033f, false);
+    expect(gauge.fill == .4f, "Revival resets interpolation.");
+    gauge.update(80, 100, .033f, false);
+    expect(gauge.fill == .8f, "New maximum resets interpolation.");
+    gauge.update(500, 100, .033f, true);
+    expect(gauge.fill == 1, "Replacement clamps over-heal.");
+    gauge.update(100, 0, .033f, false);
+    expect(!gauge.maximum && !gauge.fill, "Invalid maximum suppresses stale health.");
+    expect(health_color(0).g < health_color(.5f).g && health_color(1).r < health_color(.5f).r,
+           "Red through yellow to green.");
+}
+
 void test_protagonist_input() {
     using coop_input::Route;
     expect(protagonist_route(InputDevice::Pad0, true, true, false) == Route::Legacy,
@@ -689,6 +836,7 @@ int main() {
     test_friendly_fire_damage();
     test_friendly_fire_aim();
     test_friendly_fire_menu();
+    test_health_bars();
     test_solo_camera_and_testing();
     test_slow_clone_creation();
     test_dead_clone();

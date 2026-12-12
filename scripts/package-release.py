@@ -20,7 +20,7 @@ RELEASE_FILES = (
 SOURCE_FILES = (
     'scripts/package-release.py', 'probe/CMakeLists.txt',
     'probe/coop_camera_core.cmake', 'probe/coop_camera_bridge.inl',
-    'probe/coop_camera_view.h', 'probe/coop_spawn_bridge.inl', 'probe/coop_menu.h',
+    'probe/coop_camera_view.h', 'probe/coop_spawn_bridge.inl', 'probe/coop_menu.h', 'probe/coop_health.h',
     'probe/coop_input_bridge.cpp', 'probe/coop_input_bridge.h', 'probe/story_probe.cpp',
     'probe/build/bridge_regression.cpp', 'probe/build/coop_regression.cpp',
 )

@@ -527,6 +527,12 @@ std::string_view coop_ini_value(std::string_view ini, std::string_view key) {
     return value;
 }
 
+coop_health::Mode load_health_bars(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    const std::string ini((std::istreambuf_iterator<char>(file)), {});
+    return coop_health::parse(coop_ini_value(ini, "health_bars"));
+}
+
 bool coop_setting_is(const std::filesystem::path& path, std::string_view key, std::string_view value) {
     std::ifstream file(path);
     const std::string ini((std::istreambuf_iterator<char>(file)), {});
@@ -2192,6 +2198,104 @@ void clear_clone_veh_target(CloneSlot& c) {
     c.targetVehUntilMs = 0;
 }
 
+struct PlayerIndicators {
+    struct Slot {
+        Ref actor{};
+        bool inVehicle = false;
+        coop_health::Gauge gauge{};
+    };
+    std::array<Slot, 4> slots{};
+
+    void refresh(Ref player, bool inVehicle, const std::vector<CloneSlot>& clones,
+                 const std::vector<bool>& vehicles, bool readHealth, float dt) {
+        std::array<Slot, 4> active{};
+        for (std::size_t i = 0; i < clones.size(); ++i) {
+            const auto& c = clones[i];
+            if (c.slotId >= 3 || c.removalDeadlineMs || !valid(c.actor) || !A::DOES_ENTITY_EXIST(c.actor)) continue;
+            active[c.slotId + 1] = {c.actor, i < vehicles.size() && vehicles[i]};
+            active[0] = {player, inVehicle};
+        }
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            auto& slot = active[i];
+            if (!readHealth || !valid(slot.actor)) continue;
+            slot.gauge = slots[i].gauge;
+            const int current = A::GET_ENTITY_HEALTH(slot.actor);
+            const int maximum = A::GET_ENTITY_MAX_HEALTH(slot.actor, false);
+            slot.gauge.update(current, maximum, dt, !same(slot.actor, slots[i].actor));
+        }
+        slots = active;
+    }
+};
+
+constexpr std::array<shvi::ui::Color, 4> kPlayerColors{{
+    {90, 235, 255, 245}, {95, 245, 130, 245}, {255, 185, 70, 245}, {245, 110, 235, 245}
+}};
+
+shvi::ui::Color health_color(float fraction) {
+    const auto mix = [](int a, int b, float t) { return static_cast<std::uint8_t>(a + (b - a) * t); };
+    const float low = std::min(1.f, fraction * 2);
+    const float high = std::max(0.f, fraction * 2 - 1);
+    return {mix(255, 86, high), mix(75, 222, low), mix(72, 122, high), 255};
+}
+
+void append_health_bar(shvi::ui::DrawList& out, const coop_health::Gauge& gauge,
+                       float x, float y, float w, float h) {
+    using Cmd = shvi::ui::DrawCmd;
+    out.push_back({Cmd::Rect, x, y, w, h, {54, 55, 62, 245}, {}});
+    if (gauge.fill > 0)
+        out.push_back({Cmd::Rect, x, y, w * gauge.fill, h, health_color(gauge.fill), {}});
+}
+
+void append_health_hud(shvi::ui::DrawList& out, const PlayerIndicators& players) {
+    using namespace shvi::ui;
+    // Right safe margin, below the game's upper-right counters.
+    constexpr float width = .130f;
+    constexpr float left = 1.f - .030f - width;
+    float y = .275f;
+    for (std::size_t i = 0; i < players.slots.size(); ++i) {
+        const auto& gauge = players.slots[i].gauge;
+        if (!gauge.maximum) continue;
+        char percent[8];
+        std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(std::round(gauge.fraction * 100)));
+        out.push_back({DrawCmd::Rect, left, y, width, .026f, {13, 14, 18, 195}, {}});
+        out.push_back({DrawCmd::Text, left + .006f, y + .004f, 0, 0, kPlayerColors[i],
+                       coop_menu::kPlayerTags[i], .25f, font::Bold, Align::Left});
+        append_health_bar(out, gauge, left + .027f, y + .010f, .065f, .006f);
+        out.push_back({DrawCmd::Text, left + width - .006f, y + .004f, 0, 0, {242, 243, 247, 255},
+                       percent, .24f, font::Bold, Align::Right});
+        y += .029f;
+    }
+}
+
+void append_badge(shvi::ui::DrawList& reticles, float sx, float sy, shvi::ui::Color accent,
+                  const char* label, const coop_health::Gauge& gauge, coop_health::Mode healthBars) {
+    using Cmd = shvi::ui::DrawCmd;
+    const std::size_t len = std::strlen(label);
+    const float badgeW = std::max(0.024f, 0.012f + static_cast<float>(len) * 0.0056f);
+    constexpr float badgeH = 0.022f;
+    const float bx = sx - badgeW * 0.5f;
+    const bool bar = coop_health::overhead(healthBars) && gauge.maximum;
+    const float by = std::max(0.f, sy - badgeH - (bar ? .012f : .004f));
+    // Translucent dark pill + colored top accent + centered label + downward head pointer
+    reticles.push_back({Cmd::Rect, bx, by, badgeW, badgeH, {12, 14, 18, 195}, {}});
+    reticles.push_back({Cmd::Rect, bx, by, badgeW, 0.0024f, accent, {}});
+    if (bar) {
+        reticles.push_back({Cmd::Rect, bx, by + badgeH, badgeW, .008f, {12, 14, 18, 215}, {}});
+        append_health_bar(reticles, gauge, bx + .001f, by + badgeH + .001f, badgeW - .002f, .005f);
+    }
+    reticles.push_back({Cmd::Rect, sx - .0012f, by + badgeH + (bar ? .008f : 0.f), .0024f, .0045f, accent, {}});
+    Cmd txt{};
+    txt.kind = Cmd::Text;
+    txt.x = sx;
+    txt.y = by + 0.0040f;
+    txt.scale = 0.24f;
+    txt.font = shvi::ui::font::Bold;
+    txt.color = accent;
+    txt.align = shvi::ui::Align::Center;
+    txt.text = label;
+    reticles.push_back(std::move(txt));
+}
+
 bool ped_is_dead(Ref actor, bool hasIsDead, bool hasPedDead) {
     return (hasIsDead && A::IS_ENTITY_DEAD(actor)) ||
         (hasPedDead && A::IS_PED_DEAD_OR_DYING(actor, true));
@@ -2425,11 +2529,18 @@ void run(void*) {
     auto api = shvi::api();
     init_paths();
     const auto coopIni = coop_ini_path();
+    auto healthBars = load_health_bars(coopIni);
+    PlayerIndicators indicators;
+    auto loggedMode = healthBars;
+    int loggedPlayers = -1;
+    shvi::ui::DrawList reticles;
+    reticles.reserve(64);
     bool friendlyFireEnabled = coop_setting_is(coopIni, "friendly_fire", "on");
     bool autoReviveClones = coop_setting_is(coopIni, "clone_revive", "auto");
     set_status("Waiting for Story Mode...");
 
     const auto has = [api](const char* name) { return api->native_exists(shvi_engine_hash(name)); };
+    const bool healthAvailable = has("GET_ENTITY_HEALTH") && has("GET_ENTITY_MAX_HEALTH");
     const bool menuAvailable = !g_overlayDisabled && has("UI_DRAW_RECT") && has("UI_DRAW_TEXT");
     const bool hasOverlayStatus = has("VI_COOP_OVERLAY_READY");
     g_menuAvailable.store(menuAvailable);
@@ -2819,6 +2930,7 @@ void run(void*) {
         }
         const bool autoRespawnBring = step == RespawnRecovery::Step::Reunite && !clones.empty();
         if (!playing || step == RespawnRecovery::Step::Waiting) {
+            indicators = {};
             playerPose.update(false);
             passengerEntry.redirect(false);
             passengerEntry.take_request();
@@ -3138,6 +3250,7 @@ void run(void*) {
                 view.aimAvailable = hasAimedEntity;
                 view.clonePickupsEnabled = clonePickupsEnabled;
                 view.sharePickupsEnabled = sharePickupsEnabled;
+                view.healthBars = healthBars;
                 view.friendlyFireEnabled = friendlyFireEnabled;
                 view.autoReviveClones = autoReviveClones;
                 view.testingEnabled = testingEnabled;
@@ -3280,6 +3393,13 @@ void run(void*) {
                         break;
                     case coop_menu::Operation::Camera:
                         g_reqToggleCam.store(true);
+                        break;
+                    case coop_menu::Operation::CycleHealthBars:
+                        healthBars = coop_health::next(healthBars);
+                        if (!save_coop_setting(coopIni, "health_bars", coop_health::keys[static_cast<unsigned>(healthBars)]))
+                            set_status("Health Bars changed, save failed");
+                        else if (!healthAvailable && healthBars != coop_health::Mode::Off)
+                            set_status("Health natives unavailable");
                         break;
                     case coop_menu::Operation::ToggleFriendlyFire: {
                         friendlyFireEnabled = !friendlyFireEnabled;
@@ -4860,11 +4980,28 @@ void run(void*) {
         }
 
         // Keep overhead player badges visible while the co-op menu is open.
-        if (menuAvailable && hasScreenCoord) {
-            shvi::ui::DrawList reticles;
+        if (menuAvailable) {
+            reticles.clear();
+            indicators.refresh(player, playerInVeh, clones, cloneInVehList,
+                               healthAvailable && healthBars != coop_health::Mode::Off, dt);
+            int players = 0;
+            for (std::size_t i = 0; i < indicators.slots.size(); ++i)
+                if (valid(indicators.slots[i].actor)) players |= 1 << i;
+            if (loggedMode != healthBars || loggedPlayers != players) {
+                char msg[112];
+                std::snprintf(msg, sizeof(msg), "story_probe: Health Bars=%s active slots=%c%c%c%c health natives=%s",
+                              coop_health::labels[static_cast<unsigned>(healthBars)],
+                              players & 1 ? '1' : '-', players & 2 ? '2' : '-',
+                              players & 4 ? '3' : '-', players & 8 ? '4' : '-', healthAvailable ? "yes" : "no");
+                api->log(msg);
+                loggedMode = healthBars;
+                loggedPlayers = players;
+            }
+            if (coop_health::hud(healthBars)) append_health_hud(reticles, indicators);
             constexpr std::int32_t kSkelHeadHash = static_cast<std::int32_t>(0x34C53E77u); // skel_head in build 1794606036
-            const auto append_head_badge = [&](Ref ped, bool inVehNow, shvi::ui::Color accent, const char* label) {
-                if (!valid(ped) || !A::DOES_ENTITY_EXIST(ped)) return;
+            const auto append_head_badge = [&](Ref ped, bool inVehNow, shvi::ui::Color accent, const char* label,
+                                               const coop_health::Gauge& gauge) {
+                if (!hasScreenCoord || !valid(ped)) return;
                 const Vec3 basePos = A::GET_ENTITY_COORDS(ped, true);
                 if (!finite(basePos)) return;
                 Vec3 anchor{basePos.x, basePos.y, basePos.z + (inVehNow ? 0.95f : 1.05f)};
@@ -4881,46 +5018,15 @@ void run(void*) {
                 if (!A::GET_SCREEN_COORD_FROM_WORLD_COORD(anchor, shvi_p2u(&sx), shvi_p2u(&sy))) return;
                 if (sx < 0.02f || sx > 0.98f || sy < 0.03f || sy > 0.96f) return;
 
-                using Cmd = shvi::ui::DrawCmd;
-                const std::size_t len = std::strlen(label);
-                const float badgeW = std::max(0.024f, 0.012f + static_cast<float>(len) * 0.0056f);
-                constexpr float badgeH = 0.022f;
-                const float bx = sx - badgeW * 0.5f;
-                const float by = sy - badgeH - 0.004f;
-                // Translucent dark pill + colored top accent + centered label + downward head pointer
-                reticles.push_back({Cmd::Rect, bx, by, badgeW, badgeH, {12, 14, 18, 195}, {}});
-                reticles.push_back({Cmd::Rect, bx, by, badgeW, 0.0024f, accent, {}});
-                reticles.push_back({Cmd::Rect, sx - 0.0012f, by + badgeH, 0.0024f, 0.0045f, accent, {}});
-                Cmd txt{};
-                txt.kind = Cmd::Text;
-                txt.x = sx;
-                txt.y = by + 0.0040f;
-                txt.scale = 0.24f;
-                txt.font = shvi::ui::font::Bold;
-                txt.color = accent;
-                txt.align = shvi::ui::Align::Center;
-                txt.text = label;
-                reticles.push_back(std::move(txt));
+                append_badge(reticles, sx, sy, accent, label, gauge, healthBars);
             };
 
-            constexpr shvi::ui::Color kCloneColors[3] = {
-                {95, 245, 130, 245},
-                {255, 185, 70, 245},
-                {245, 110, 235, 245},
-            };
-            const auto& tags = coop_menu::kPlayerTags;
-
-            if (!clones.empty() || coopCam.active) {
-                append_head_badge(player, playerInVeh, {90, 235, 255, 245}, tags[0]);
-                for (std::size_t idx = 0; idx < clones.size(); ++idx) {
-                    const auto& c = clones[idx];
-                    if (c.slotId >= 3) continue;
-                    const bool cInVeh = idx < cloneInVehList.size() && cloneInVehList[idx];
-                    append_head_badge(c.actor, cInVeh, kCloneColors[c.slotId], coop_menu::slot_tag(c.slotId));
-                }
+            for (std::size_t i = 0; i < indicators.slots.size(); ++i) {
+                const auto& slot = indicators.slots[i];
+                append_head_badge(slot.actor, slot.inVehicle, kPlayerColors[i], coop_menu::kPlayerTags[i], slot.gauge);
             }
 
-            if (!menu.IsOpen()) {
+            if (hasScreenCoord && !menu.IsOpen()) {
                 const auto append_lock_reticle = [&](Ref target, shvi::ui::Color color, const char* tag) {
                     if (!valid(target) || !A::DOES_ENTITY_EXIST(target)) return;
                     const Vec3 tp = target_aim_point(target, hasHumanPed);
@@ -4937,7 +5043,7 @@ void run(void*) {
                 }
                 for (const auto& c : clones) {
                     if (c.wasAiming && valid(c.lastAimLock) && c.slotId < 3) {
-                        append_lock_reticle(c.lastAimLock, kCloneColors[c.slotId], coop_menu::slot_tag(c.slotId));
+                        append_lock_reticle(c.lastAimLock, kPlayerColors[c.slotId + 1], coop_menu::slot_tag(c.slotId));
                     }
                     if (c.underCloseAttack && valid(c.actor) && A::DOES_ENTITY_EXIST(c.actor) && c.slotId < 3) {
                         const Vec3 cp = A::GET_ENTITY_COORDS(c.actor, true);

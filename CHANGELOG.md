@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Health Bars displays individual P1-P4 health in both the side HUD and the overhead tags by default. Switch modes or turn bars off from the co-op menu. The choice is saved in `coop.ini`.
 - Dynamic Camera can be enabled for solo play. Testing in the standard co-op launcher lets the main device control an active clone.
 - Friendly Fire can be toggled from the main co-op menu during gameplay. It defaults to off and is saved in `coop.ini`.
 - P2-P4 Revive can be set to Manual or Auto from the main menu. Manual is the default and the choice is saved in `coop.ini`.
