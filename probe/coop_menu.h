@@ -22,7 +22,7 @@ enum class Operation {
     Create, Remove, RetryCleanup, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
-    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars
+    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay, ToggleInfiniteAmmo
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -88,6 +88,8 @@ struct View {
     bool clonePickupsEnabled = true;
     bool sharePickupsEnabled = true;
     coop_health::Mode healthBars = coop_health::kDefaultMode;
+    bool ammoDisplay = true;
+    bool infiniteAmmo = false;
     bool friendlyFireEnabled = false;
     bool autoReviveClones = false;
     bool testingEnabled = false;
@@ -101,7 +103,8 @@ struct View {
             borrowingEnabled == other.borrowingEnabled && aimAvailable == other.aimAvailable &&
             clonePickupsEnabled == other.clonePickupsEnabled &&
             sharePickupsEnabled == other.sharePickupsEnabled &&
-            healthBars == other.healthBars &&
+            healthBars == other.healthBars && ammoDisplay == other.ammoDisplay &&
+            infiniteAmmo == other.infiniteAmmo &&
             friendlyFireEnabled == other.friendlyFireEnabled &&
             autoReviveClones == other.autoReviveClones &&
             testingEnabled == other.testingEnabled && testingAvailable == other.testingAvailable &&
@@ -255,6 +258,10 @@ public:
                  view.healthBars == coop_health::Mode::Off ? kTagMuted : kTagOn)
             .Hint("Cycle OFF / HUD / Overhead / Both");
 
+        Button(root, "Ammo Display", {Operation::ToggleAmmoDisplay})
+            .Tag(view.ammoDisplay ? "ON" : "OFF", view.ammoDisplay ? kTagOn : kTagMuted)
+            .Hint("Show ammunition on the side HUD");
+
         auto& weapons = menu_->AddPage("Weapons & pickups");
         root.Submenu("Weapons & pickups", weapons)
             .Tag(view.clonePickupsEnabled ? (view.sharePickupsEnabled ? "Team" : "Individual") : "Off",
@@ -277,6 +284,10 @@ public:
         Button(root, "Friendly Fire", {Operation::ToggleFriendlyFire})
             .Tag(view.friendlyFireEnabled ? "ON" : "OFF", view.friendlyFireEnabled ? kTagOn : kTagMuted)
             .Hint("Allow damage between co-op players");
+
+        Button(root, "Infinite Ammo", {Operation::ToggleInfiniteAmmo})
+            .Tag(view.infiniteAmmo ? "ON" : "OFF", view.infiniteAmmo ? kTagOn : kTagMuted)
+            .Hint("Unlimited reserve for P2-P4 with normal reloads");
 
         Button(root, "P2-P4 Revive", {Operation::ToggleCloneRevive})
             .Tag(view.autoReviveClones ? "Auto" : "Manual", view.autoReviveClones ? kTagOn : kTagMuted)
@@ -355,6 +366,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
+        if (isRoot) { style.maxVisible = 14; style.itemHeight *= 12.f / 14.f; }
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -365,7 +377,7 @@ public:
         // Share the original root list height between rows and decorative captions.
         struct Group { int first; const char* caption; };
         constexpr Group groups[] = {
-            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {7, "G A M E P L A Y"}, {10, "A D V A N C E D"}
+            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {8, "G A M E P L A Y"}, {12, "A D V A N C E D"}
         };
         constexpr float groupHeight = 0.018f;
         constexpr float groupScale = 0.22f;
@@ -619,8 +631,9 @@ private:
             { "...####...", "....##....", "....##....", "....##....", "...#..#...", "..#....#..", ".#......#.", "#..####..#", "#........#", ".########." }, // Testing
             { "....##....", "..#....#..", ".#......#.", "..........", "#...##...#", "#...##...#", "..........", ".#......#.", "..#....#..", "....##...." }, // Friendly Fire
             { "..........", ".###..###.", "##########", "##########", ".########.", "..######..", "...####...", "....##....", "..........", ".........." }, // Health Bars
+            { "..#...#...", ".###.###..", ".###.###..", ".###.###..", ".###.###..", ".###.###..", ".###.###..", "..........", ".###.###..", ".........." }, // Ammo
         };
-        constexpr std::array iconForRow{0, 1, 1, 1, 2, 5, 8, 3, 7, 1, 4, 6};
+        constexpr std::array iconForRow{0, 1, 1, 1, 2, 5, 8, 9, 3, 7, 9, 1, 4, 6};
         if (static_cast<std::size_t>(index) >= iconForRow.size()) return;
         constexpr float pixelY = 0.0022f;
         const float pixelX = pixelY / aspect;

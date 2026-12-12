@@ -293,6 +293,24 @@ struct CloneInput {
     bool boost = false;
 };
 
+// Keep the original aim and muzzle while the engine posts the ammo debit.
+struct CloneRay {
+    Vec3 from{}, aim{};
+    int pellets = 1;
+    float spread = 0;
+    bool ignoreSelf = false, basic = false;
+};
+
+struct PendingShot {
+    std::uint32_t weapon = 0, type = 0;
+    int before = -1, immediate = -1;
+    bool infinite = false;
+    CloneRay ray{};
+    Ref target{};
+    int health = -1;
+    bool hitBefore = false;
+};
+
 struct CloneSlot {
     Ref actor{};
     std::size_t slotId = 0;
@@ -331,7 +349,9 @@ struct CloneSlot {
     std::uint64_t pendingEquipUntilMs = 0;
     std::vector<std::uint32_t> extraWeapons;
     std::uint32_t clipWeapon = 0;
-    int clipAmmoLeft = 0;
+    PendingShot pendingShot{};
+    int shotsSinceReload = 0;
+    int reloadCapacity = 0;
     std::uint64_t reloadUntilMs = 0;
     std::uint64_t lastShotMs = 0;
     std::uint64_t lastAimTaskMs = 0;
@@ -1700,14 +1720,19 @@ bool is_firearm_weapon(std::uint32_t hash) {
     return hash != 0 && hash != unarmed;
 }
 
-std::uint32_t clone_current_weapon(Ref ped, bool hasGetCurWpn, bool hasHeldWpn = false) {
+std::uint32_t clone_current_weapon(Ref ped, bool hasGetCurWpn, bool hasHeldWpn = false,
+                                   std::uint32_t* equipped = nullptr) {
     if (!valid(ped)) return 0;
     if (hasGetCurWpn) {
         std::uint32_t w = 0;
-        if (A::GET_CURRENT_PED_WEAPON(ped, shvi_p2u(&w), 0, false) && is_firearm_weapon(w)) return w;
+        if (A::GET_CURRENT_PED_WEAPON(ped, shvi_p2u(&w), 0, false)) {
+            if (equipped && dispatched()) *equipped = w;
+            if (is_firearm_weapon(w)) return w;
+        }
     }
     if (hasHeldWpn) {
         const std::uint32_t h = A::_GET_PED_CURRENT_HELD_WEAPON(ped);
+        if (equipped && !*equipped && dispatched()) *equipped = h;
         if (is_firearm_weapon(h)) return h;
     }
     return 0;
@@ -1754,7 +1779,10 @@ void grant_ammo_to_ped(Ref ped, std::uint32_t weaponHash, bool hasSetAmmoByType,
     if (!valid(ped) || !A::DOES_ENTITY_EXIST(ped)) return;
     if (hasSetAmmoByType && hasRecAmmo && is_firearm_weapon(weaponHash)) {
         const std::uint32_t ammoType = A::_GET_AMMO_RECOMMENDED_TYPE_FOR_WEAPON(weaponHash);
-        if (ammoType != 0) A::SET_PED_AMMO_BY_TYPE(ped, ammoType, 250, 0);
+        int maximum = 0;
+        if (ammoType && dispatched() && A::GET_MAX_AMMO(ped, shvi_p2u(&maximum), weaponHash) &&
+            dispatched() && maximum > 0)
+            A::SET_PED_AMMO_BY_TYPE(ped, ammoType, maximum, 0);
     }
     if (hasRefill) A::_REFILL_AMMO_IN_CURRENT_PED_WEAPON(ped);
 }
@@ -1858,8 +1886,7 @@ int copy_weapons_from_protagonist(Ref player, CloneSlot& c, std::uint64_t now,
 
 void cycle_clone_weapon(CloneSlot& c, bool hasGiveCollection,
                         bool hasHasWeapon, bool hasSetWeapon, bool hasGetCurWpn,
-                        bool hasBestWpn, bool hasHeldWpn,
-                        bool hasSetAmmoByType, bool hasRecAmmo, bool hasRefill) {
+                        bool hasBestWpn, bool hasHeldWpn) {
     if (!valid(c.actor)) return;
     if (!c.armed) arm_clone(c, hasGiveCollection);
 
@@ -1882,7 +1909,6 @@ void cycle_clone_weapon(CloneSlot& c, bool hasGiveCollection,
         } else if (is_firearm_weapon(c.lastEquippedWeapon)) {
             c.weaponIdx = 0;
             if (hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor, c.lastEquippedWeapon, true, 0, false, false, 4);
-            grant_ammo_to_ped(c.actor, c.lastEquippedWeapon, hasSetAmmoByType, hasRecAmmo, hasRefill);
             char msg[96];
             std::snprintf(msg, sizeof(msg), "%s: %s", coop_menu::slot_tag(c.slotId), weapon_display_name(c.lastEquippedWeapon));
             set_status(msg);
@@ -1911,7 +1937,6 @@ void cycle_clone_weapon(CloneSlot& c, bool hasGiveCollection,
     c.pendingEquipWeapon = c.lastEquippedWeapon;
     c.pendingEquipUntilMs = 0; // Cancel any pending auto-equip so manual L1/LB/Tab choice sticks immediately
     if (hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor, targetHash, true, 0, false, false, 4);
-    if (next >= 0) grant_ammo_to_ped(c.actor, targetHash, hasSetAmmoByType, hasRecAmmo, hasRefill);
 
     char msg[96];
     std::snprintf(msg, sizeof(msg), "%s: %s", coop_menu::slot_tag(c.slotId), targetName);
@@ -2314,7 +2339,6 @@ bool try_clone_ground_pickup(CloneSlot& c, Vec3 cpos, Ref player, Vec3 ppos,
             if (!valid(ally.actor) || !A::DOES_ENTITY_EXIST(ally.actor)) continue;
             if (hasSetHealth) A::SET_ENTITY_HEALTH(ally.actor, 200, Ref{}, false, false);
             grant_ammo_to_ped(ally.actor, ally.lastEquippedWeapon, hasSetAmmoByType, hasRecAmmo, hasRefill);
-            if (ally.clipAmmoLeft < 30) ally.clipAmmoLeft = 30;
         }
         outScheduleWeaponSync = true;
         char msg[96];
@@ -2327,7 +2351,6 @@ bool try_clone_ground_pickup(CloneSlot& c, Vec3 cpos, Ref player, Vec3 ppos,
     if (hasSetHealth) A::SET_ENTITY_HEALTH(c.actor, 200, Ref{}, false, false);
     if (!c.armed && hasGiveWpnCol) arm_clone(c, hasGiveWpnCol);
     grant_ammo_to_ped(c.actor, c.lastEquippedWeapon, hasSetAmmoByType, hasRecAmmo, hasRefill);
-    if (c.clipAmmoLeft < 30) c.clipAmmoLeft = 30;
 
     if (hasSetMission) A::SET_ENTITY_AS_MISSION_ENTITY(bestObj, true, true);
     if (hasDeleteObj) {
@@ -2344,10 +2367,124 @@ bool try_clone_ground_pickup(CloneSlot& c, Vec3 cpos, Ref player, Vec3 ppos,
     return true;
 }
 
+struct AmmoNatives {
+    bool read = false;
+    bool write = false;
+    bool reloadState = false;
+    bool trigger = false;
+    bool current = false;
+    bool held = false;
+    bool shooting = false;
+    bool damageSource = false;
+};
+
+struct AmmoSample {
+    std::uint32_t type = 0;
+    int total = -1;
+};
+
+int ammo_stock(Ref actor, std::uint32_t type) {
+    const int total = A::GET_PED_AMMO_BY_TYPE(actor, type);
+    return dispatched() && total >= 0 ? total : -1;
+}
+
+AmmoSample read_ammo(Ref actor, std::uint32_t weapon) {
+    const auto type = A::GET_PED_AMMO_TYPE_FROM_WEAPON(actor, weapon);
+    if (!dispatched() || !type) return {};
+    const int total = ammo_stock(actor, type);
+    if (total < 0) return {};
+    return {type, total};
+}
+
+Vec3 clone_ray_origin(Ref actor, bool hasWpnEnt) {
+    Vec3 from = A::GET_ENTITY_COORDS(actor, true);
+    from.z += 0.45f;
+    if (hasWpnEnt) {
+        Ref gun = A::GET_CURRENT_PED_WEAPON_ENTITY_INDEX(actor, 0);
+        if (valid(gun) && A::DOES_ENTITY_EXIST(gun)) {
+            Vec3 gp = A::GET_ENTITY_COORDS(gun, true);
+            if (finite(gp)) from = gp;
+        }
+    }
+    return from;
+}
+
+bool emit_clone_ray(Ref actor, std::uint32_t weaponHash, const CloneRay& ray) {
+    const auto& [from, aimPos, pellets, spread, hasShootIgnore, hasShootBullet] = ray;
+    bool emitted = false;
+    for (int i = 0; i < pellets; ++i) {
+        Vec3 to = aimPos;
+        if (spread > 0.0f) {
+            float dist = std::hypot(aimPos.x - from.x, aimPos.y - from.y);
+            float r = spread * dist;
+            to.x += r * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
+            to.y += r * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
+            to.z += r * 0.5f * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
+        }
+        emit_bullet_ray(actor, weaponHash, from, to, hasShootIgnore, hasShootBullet);
+        emitted |= dispatched();
+    }
+    return emitted;
+}
+
+bool native_hit(Ref actor, const PendingShot& shot) {
+    if (!valid(shot.target)) return false;
+    if (!A::DOES_ENTITY_EXIST(shot.target)) return true;
+    if (shot.health < 0) return false;
+    // Damage attribution can stay set after an earlier shot. An old flag
+    // alone must not suppress every subsequent shot from this clone.
+    const bool hit = A::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(shot.target, actor, true, true);
+    if (!dispatched()) return true;
+    if (!hit || !shot.hitBefore) return hit;
+    const int health = A::GET_ENTITY_HEALTH(shot.target);
+    return !dispatched() || health < shot.health;
+}
+
+void observe_clone_shot(CloneSlot& c, AmmoNatives ammo, bool infinite, std::uint64_t now) {
+    const auto shot = c.pendingShot;
+    if (!shot.type) return;
+    c.pendingShot = {};
+    if (shot.infinite != infinite) return;
+    const int next = ammo_stock(c.actor, shot.type);
+    const char* outcome = "unconfirmed";
+    if (infinite) {
+        if (ammo.write && next >= 0 && next < shot.before)
+            A::SET_PED_AMMO_BY_TYPE(c.actor, shot.type, shot.before, 0);
+        outcome = "infinite";
+    } else if (next == shot.before - 1 && next >= 0) {
+        // Consume the pending request before dispatch. One native debit
+        // authorizes one original volley, including the last round at zero.
+        if (native_hit(c.actor, shot)) {
+            outcome = "suppressed";
+        } else if (emit_clone_ray(c.actor, shot.weapon, shot.ray)) {
+            outcome = "assisted";
+            // Some hosts may debit the assisted ray too. Only restore a
+            // second debit observed synchronously across this exact volley.
+            if (ammo.write && next > 0) {
+                const int after = ammo_stock(c.actor, shot.type);
+                if (after >= 0 && after < next)
+                    A::SET_PED_AMMO_BY_TYPE(c.actor, shot.type, next, 0);
+            }
+        }
+    } else if ((next == shot.before || next < 0) && now - c.lastShotMs < 250) {
+        // Most debits arrive later than the next tick. Expiry only cancels
+        // an unconfirmed request, never grants a shot or deducts stock.
+        c.pendingShot = shot;
+        return;
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line),
+        "story_probe: ammo %s weapon=%08X before=%d immediate=%d next=%d damage=%s delay=%llu",
+        coop_menu::slot_tag(c.slotId), shot.weapon, shot.before, shot.immediate, next, outcome,
+        static_cast<unsigned long long>(now - c.lastShotMs));
+    shvi::api()->log(line);
+}
+
 void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std::uint64_t now,
                        bool hasWpnGroup, bool hasMaxClip, bool hasReload, bool hasWpnEnt,
-                       bool hasShootIgnore, bool hasShootBullet) {
-    if ((!hasShootIgnore && !hasShootBullet) || weaponHash == 0 || now < c.reloadUntilMs) return;
+                       bool hasShootIgnore, bool hasShootBullet, AmmoNatives ammo, bool infinite, Ref target = {}) {
+    if (c.pendingShot.type || !weaponHash || now < c.reloadUntilMs || !finite(aimPos)) return;
+    if ((!hasShootIgnore && !hasShootBullet) || (!infinite && (!ammo.read || !ammo.trigger))) return;
 
     std::uint64_t intervalMs = 250;
     int pellets = 1;
@@ -2363,43 +2500,67 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
     }
     if (now - c.lastShotMs < intervalMs) return;
 
-    if (weaponHash != c.clipWeapon) {
-        c.clipWeapon = weaponHash;
-        int cap = hasMaxClip ? A::GET_MAX_AMMO_IN_CLIP(c.actor, weaponHash) : 30;
-        if (cap <= 0 || cap > 500) cap = 30;
-        c.clipAmmoLeft = cap;
-    }
-    if (c.clipAmmoLeft <= 0) {
-        if (hasReload) A::MAKE_PED_RELOAD(c.actor);
-        c.reloadUntilMs = now + 1800;
-        int cap = hasMaxClip ? A::GET_MAX_AMMO_IN_CLIP(c.actor, weaponHash) : 30;
-        if (cap <= 0 || cap > 500) cap = 30;
-        c.clipAmmoLeft = cap;
+    if (ammo.reloadState && A::IS_PED_RELOADING(c.actor) && dispatched()) {
+        c.shotsSinceReload = 0;
         return;
     }
-    --c.clipAmmoLeft;
-    c.lastShotMs = now;
-
-    Vec3 from = A::GET_ENTITY_COORDS(c.actor, true);
-    from.z += 0.45f;
-    if (hasWpnEnt) {
-        Ref gun = A::GET_CURRENT_PED_WEAPON_ENTITY_INDEX(c.actor, 0);
-        if (valid(gun) && A::DOES_ENTITY_EXIST(gun)) {
-            Vec3 gp = A::GET_ENTITY_COORDS(gun, true);
-            if (finite(gp)) from = gp;
+    // The menu selection may still be streaming. Sample the weapon the HUD
+    // sees rather than charging a cached loadout or a previously held SMG.
+    std::uint32_t equipped = 0;
+    clone_current_weapon(c.actor, ammo.current, ammo.held, &equipped);
+    if (!is_firearm_weapon(equipped) || equipped == 0xAFEF2A99u) return;
+    weaponHash = equipped;
+    const auto before = ammo.read ? read_ammo(c.actor, weaponHash) : AmmoSample{};
+    if (!infinite) {
+        if (before.total <= 0) return;
+        PendingShot shot{weaponHash, before.type, before.total};
+        shot.ray = {clone_ray_origin(c.actor, hasWpnEnt), aimPos, pellets, spread, hasShootIgnore, hasShootBullet};
+        shot.target = target;
+        if (valid(target) && ammo.damageSource) {
+            shot.health = A::GET_ENTITY_HEALTH(target);
+            if (!dispatched()) return;
+            shot.hitBefore = A::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(target, c.actor, true, true);
+            if (!dispatched()) return;
         }
+        A::_SHOOT_TRIGGER_AT_COORDS(c.actor, aimPos, true, 0.f, 0, 0.f);
+        c.lastShotMs = now;
+        if (!dispatched()) {
+            shvi::api()->log("story_probe: ammo trigger dispatch failed");
+            return;
+        }
+        shot.immediate = ammo_stock(c.actor, before.type);
+        c.pendingShot = shot;
+        return;
     }
 
-    for (int i = 0; i < pellets; ++i) {
-        Vec3 to = aimPos;
-        if (spread > 0.0f) {
-            float dist = std::hypot(aimPos.x - from.x, aimPos.y - from.y);
-            float r = spread * dist;
-            to.x += r * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
-            to.y += r * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
-            to.z += r * 0.5f * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
-        }
-        emit_bullet_ray(c.actor, weaponHash, from, to, hasShootIgnore, hasShootBullet);
+    // The assisted rays do not expose an inventory UID. Preserve the existing
+    // reload cadence only with a real capacity. Never use it as a HUD count.
+    if (weaponHash != c.clipWeapon) {
+        c.clipWeapon = weaponHash;
+        c.shotsSinceReload = 0;
+        c.reloadCapacity = 0;
+    }
+    if (hasMaxClip && !c.reloadCapacity) {
+        const int capacity = A::GET_MAX_AMMO_IN_CLIP(c.actor, weaponHash);
+        if (dispatched() && capacity > 0) c.reloadCapacity = capacity;
+    }
+    if (c.reloadCapacity && c.shotsSinceReload >= c.reloadCapacity) {
+        if (hasReload) A::MAKE_PED_RELOAD(c.actor);
+        c.reloadUntilMs = now + 1800;
+        c.shotsSinceReload = 0;
+        return;
+    }
+    const CloneRay ray{clone_ray_origin(c.actor, hasWpnEnt), aimPos, pellets, spread, hasShootIgnore, hasShootBullet};
+    if (!emit_clone_ray(c.actor, weaponHash, ray)) return;
+    if (c.reloadCapacity) ++c.shotsSinceReload;
+    c.lastShotMs = now;
+    // Restore only an actual debit. Never grant a stockpile, touch P1 or
+    // enable the engine's infinite-clip flag (which disables reloads).
+    if (before.type) {
+        const int after = ammo_stock(c.actor, before.type);
+        c.pendingShot = {weaponHash, before.type, before.total, after, true};
+        if (ammo.write && after >= 0 && after < before.total)
+            A::SET_PED_AMMO_BY_TYPE(c.actor, before.type, before.total, 0);
     }
 }
 
@@ -2469,6 +2630,11 @@ struct PlayerIndicators {
         Ref actor{};
         bool inVehicle = false;
         coop_health::Gauge gauge{};
+        std::string ammo;
+        bool empty = false;
+        bool unlimited = false;
+        std::uint64_t reloadUntil = 0;
+        std::uint32_t reloadWeapon = 0;
     };
     std::array<Slot, 4> slots{};
 
@@ -2479,6 +2645,8 @@ struct PlayerIndicators {
             const auto& c = clones[i];
             if (c.slotId >= 3 || detaching(c.actor) || !valid(c.actor) || !A::DOES_ENTITY_EXIST(c.actor)) continue;
             active[c.slotId + 1] = {c.actor, i < vehicles.size() && vehicles[i]};
+            active[c.slotId + 1].reloadUntil = c.reloadUntilMs;
+            active[c.slotId + 1].reloadWeapon = c.clipWeapon;
             active[0] = {player, inVehicle};
         }
         for (std::size_t i = 0; i < slots.size(); ++i) {
@@ -2489,7 +2657,34 @@ struct PlayerIndicators {
             const int maximum = A::GET_ENTITY_MAX_HEALTH(slot.actor, false);
             slot.gauge.update(current, maximum, dt, !same(slot.actor, slots[i].actor));
         }
-        slots = active;
+        slots = std::move(active);
+    }
+
+    void sample_ammo(std::uint32_t equippedP1, bool deadP1, bool infinite, AmmoNatives natives,
+                     bool current, bool held, bool gunCheck, std::uint64_t now) {
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            auto& slot = slots[i];
+            if (!valid(slot.actor) || (!i && deadP1)) continue;
+            std::uint32_t weapon = i ? 0 : equippedP1;
+            if (i) clone_current_weapon(slot.actor, current, held, &weapon);
+            if (!weapon) continue;
+            if (weapon == joaat("WEAPON_UNARMED") || weapon == 0xAFEF2A99u) {
+                slot.ammo = "UNARMED";
+                continue;
+            }
+            if (gunCheck && (!A::IS_WEAPON_A_GUN(weapon) || !dispatched())) continue;
+            slot.unlimited = i && infinite;
+            if (!slot.unlimited) {
+                if (!natives.read) continue;
+                const auto sample = read_ammo(slot.actor, weapon);
+                if (sample.total < 0) continue;
+                slot.empty = sample.total == 0;
+                slot.ammo = slot.empty ? "OUT OF AMMO" : std::to_string(sample.total);
+            }
+            if (!slot.empty && ((slot.reloadWeapon == weapon && now < slot.reloadUntil) ||
+                                (natives.reloadState && A::IS_PED_RELOADING(slot.actor))))
+                slot.ammo = "RELOAD " + slot.ammo;
+        }
     }
 };
 
@@ -2512,24 +2707,46 @@ void append_health_bar(shvi::ui::DrawList& out, const coop_health::Gauge& gauge,
         out.push_back({Cmd::Rect, x, y, w * gauge.fill, h, health_color(gauge.fill), {}});
 }
 
-void append_health_hud(shvi::ui::DrawList& out, const PlayerIndicators& players) {
+void append_health_hud(shvi::ui::DrawList& out, const PlayerIndicators& players, bool showHealth = true) {
     using namespace shvi::ui;
     // Right safe margin, below the game's upper-right counters.
     constexpr float width = .130f;
     constexpr float left = 1.f - .030f - width;
     float y = .275f;
     for (std::size_t i = 0; i < players.slots.size(); ++i) {
-        const auto& gauge = players.slots[i].gauge;
-        if (!gauge.maximum) continue;
-        char percent[8];
-        std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(std::round(gauge.fraction * 100)));
-        out.push_back({DrawCmd::Rect, left, y, width, .026f, {13, 14, 18, 195}, {}});
+        const auto& slot = players.slots[i];
+        const auto& gauge = slot.gauge;
+        const bool bar = showHealth && gauge.maximum;
+        const bool ammo = !slot.ammo.empty() || slot.unlimited;
+        if (!bar && !ammo) continue;
+        const float height = bar && ammo ? .044f : .026f;
+        out.push_back({DrawCmd::Rect, left, y, width, height, {13, 14, 18, 195}, {}});
         out.push_back({DrawCmd::Text, left + .006f, y + .004f, 0, 0, kPlayerColors[i],
                        coop_menu::kPlayerTags[i], .25f, font::Bold, Align::Left});
-        append_health_bar(out, gauge, left + .027f, y + .010f, .065f, .006f);
-        out.push_back({DrawCmd::Text, left + width - .006f, y + .004f, 0, 0, {242, 243, 247, 255},
-                       percent, .24f, font::Bold, Align::Right});
-        y += .029f;
+        if (bar) {
+            char percent[8];
+            std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(std::round(gauge.fraction * 100)));
+            append_health_bar(out, gauge, left + .027f, y + .010f, .065f, .006f);
+            out.push_back({DrawCmd::Text, left + width - .006f, y + .004f, 0, 0, {242, 243, 247, 255},
+                           percent, .24f, font::Bold, Align::Right});
+        }
+        if (ammo) {
+            const float top = y + (bar ? .022f : .004f);
+            const Color ink = slot.empty ? Color{255, 75, 72, 255} : Color{242, 243, 247, 255};
+            if (!slot.ammo.empty())
+                out.push_back({DrawCmd::Text, left + width - (slot.unlimited ? .025f : .006f),
+                               top, 0, 0, ink, slot.ammo, .23f, font::Bold, Align::Right});
+            // Draw the infinity glyph even on overlay fonts limited to ASCII.
+            if (slot.unlimited) {
+                constexpr const char* glyph[] = { "011000110", "100101001", "100010001", "100101001", "011000110" };
+                for (int r = 0; r < 5; ++r)
+                    for (int x = 0; x < 9; ++x)
+                        if (glyph[r][x] == '1')
+                            out.push_back({DrawCmd::Rect, left + width - .020f + x * .0015f,
+                                           top + .002f + r * .0025f, .0016f, .0026f, ink, {}});
+            }
+        }
+        y += height + .003f;
     }
 }
 
@@ -2832,6 +3049,8 @@ void run(void*) {
     init_paths();
     const auto coopIni = coop_ini_path();
     auto healthBars = load_health_bars(coopIni);
+    bool ammoDisplay = !coop_setting_is(coopIni, "ammo_display", "off");
+    bool infiniteAmmo = coop_setting_is(coopIni, "infinite_ammo", "on");
     PlayerIndicators indicators;
     auto loggedMode = healthBars;
     int loggedPlayers = -1;
@@ -2948,7 +3167,14 @@ void run(void*) {
     const bool hasVehAimPed     = has("TASK_VEHICLE_AIM_AT_PED");
     const bool hasBestWpn       = has("GET_BEST_PED_WEAPON");
     const bool hasSetAmmoByType = has("SET_PED_AMMO_BY_TYPE");
-    const bool hasRecAmmo       = has("_GET_AMMO_RECOMMENDED_TYPE_FOR_WEAPON");
+    const AmmoNatives ammoNatives{has("GET_PED_AMMO_TYPE_FROM_WEAPON") && has("GET_PED_AMMO_BY_TYPE"),
+                                  hasSetAmmoByType, has("IS_PED_RELOADING"), has("_SHOOT_TRIGGER_AT_COORDS"),
+                                  hasGetCurWpn, hasHeldWpn, has("IS_PED_SHOOTING"),
+                                  healthAvailable && has("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY")};
+    api->log(infiniteAmmo ? "story_probe: Infinite Ammo ON" : "story_probe: Infinite Ammo OFF");
+    if (!ammoNatives.trigger || !ammoNatives.read)
+        api->log("story_probe: finite fire unavailable (trigger or inventory read missing)");
+    const bool hasRecAmmo       = has("_GET_AMMO_RECOMMENDED_TYPE_FOR_WEAPON") && has("GET_MAX_AMMO");
     const bool hasRefill        = has("_REFILL_AMMO_IN_CURRENT_PED_WEAPON");
     const bool hasPlayerTarget = has("GET_PLAYER_TARGET_ENTITY");
     const bool hasInteractionTarget = has("GET_PLAYER_INTERACTION_TARGET_ENTITY");
@@ -2958,7 +3184,7 @@ void run(void*) {
     const bool hasSimulatedAim = has("SET_PLAYER_SIMULATE_AIMING");
     PlayerAimPose playerPose;
     PlayerShotOrigin playerOrigin{hasWpnEnt, hasBoneIndex && hasBonePos};
-    const bool hasPedShooting   = has("IS_PED_SHOOTING");
+    const bool hasPedShooting   = ammoNatives.shooting;
     const bool hasDisableControl= has("DISABLE_CONTROL_ACTION");
     const bool hasDisableFiring = has("DISABLE_PLAYER_FIRING");
     const bool hasIsRagdoll     = has("IS_PED_RAGDOLL");
@@ -3439,6 +3665,9 @@ void run(void*) {
             if (finite(respawnPos)) A::SET_ENTITY_COORDS(c.actor, respawnPos, false, false, false, false, -1.0f);
             lock_clone_ai(c.actor, player, c.usesNpcAppearance);
             c.deadSinceMs = 0;
+            c.pendingShot = {};
+            c.clipWeapon = 0;
+            c.reloadUntilMs = 0;
             c.nextReviveAttemptMs = 0;
             c.reviveGraceUntilMs = tNow + 1000;
             c.device = InputDevice::None;
@@ -3522,6 +3751,8 @@ void run(void*) {
                 view.clonePickupsEnabled = clonePickupsEnabled;
                 view.sharePickupsEnabled = sharePickupsEnabled;
                 view.healthBars = healthBars;
+                view.ammoDisplay = ammoDisplay;
+                view.infiniteAmmo = infiniteAmmo;
                 view.friendlyFireEnabled = friendlyFireEnabled;
                 view.autoReviveClones = autoReviveClones;
                 view.testingEnabled = testingEnabled;
@@ -3667,6 +3898,21 @@ void run(void*) {
                         else if (!healthAvailable && healthBars != coop_health::Mode::Off)
                             set_status("Health natives unavailable");
                         break;
+                    case coop_menu::Operation::ToggleAmmoDisplay:
+                        ammoDisplay = !ammoDisplay;
+                        if (!save_coop_setting(coopIni, "ammo_display", ammoDisplay ? "on" : "off"))
+                            set_status("Ammo Display changed, save failed");
+                        break;
+                    case coop_menu::Operation::ToggleInfiniteAmmo:
+                        infiniteAmmo = !infiniteAmmo;
+                        api->log(infiniteAmmo ? "story_probe: Infinite Ammo ON" : "story_probe: Infinite Ammo OFF");
+                        for (auto& c : clones) {
+                            c.pendingShot = {};
+                            c.clipWeapon = 0;
+                        }
+                        if (!save_coop_setting(coopIni, "infinite_ammo", infiniteAmmo ? "on" : "off"))
+                            set_status("Infinite Ammo changed, save failed");
+                        break;
                     case coop_menu::Operation::ToggleFriendlyFire: {
                         friendlyFireEnabled = !friendlyFireEnabled;
                         if (!clones.empty()) {
@@ -3758,7 +4004,7 @@ void run(void*) {
                         const auto actor = find_active_clone(clones, command->slot);
                         if (actor == clones.end()) break;
                         cycle_clone_weapon(*actor, hasGiveWpnCol, hasHasWeapon, hasSetWeapon,
-                                           hasGetCurWpn, hasBestWpn, hasHeldWpn, hasSetAmmoByType, hasRecAmmo, hasRefill);
+                                           hasGetCurWpn, hasBestWpn, hasHeldWpn);
                         break;
                     }
                     case coop_menu::Operation::SetCloneWeapon: {
@@ -4606,7 +4852,9 @@ void run(void*) {
         const bool protOnFoot = valid(player) && (!hasInVeh || !A::IS_PED_IN_ANY_VEHICLE(player, false, false, true));
         const bool protDeadNow = valid(player) && ((hasIsDead && A::IS_ENTITY_DEAD(player)) ||
                                                    (hasPedDead && A::IS_PED_DEAD_OR_DYING(player, true)));
-        const std::uint32_t protCurWpn = valid(player) ? clone_current_weapon(player, hasGetCurWpn, hasHeldWpn) : 0;
+        std::uint32_t equippedP1 = 0;
+        const std::uint32_t protCurWpn = valid(player)
+            ? clone_current_weapon(player, hasGetCurWpn, hasHeldWpn, ammoDisplay && !clones.empty() ? &equippedP1 : nullptr) : 0;
         TeamAimFrame teamFrame{hasBoneIndex && hasBonePos};
         const auto target_aim_point = [&](Ref target) {
             return team_aim(target, player, clones, friendlyFireEnabled)
@@ -4786,7 +5034,8 @@ void run(void*) {
         for (std::size_t i = 0; i < clones.size(); ++i) {
             auto& c = clones[i];
 
-            if (tNow < c.reviveGraceUntilMs) continue;
+            if (same(c.actor, player) || tNow < c.reviveGraceUntilMs) continue;
+            if (c.pendingShot.type) observe_clone_shot(c, ammoNatives, infiniteAmmo, tNow);
 
             Vec3 cpos = clonePositions[i];
             bool inVeh = cloneInVehList[i];
@@ -4800,7 +5049,7 @@ void run(void*) {
                     push_unique_weapon(c.extraWeapons, bestNow);
                     if (curW != bestNow && hasSetWeapon) {
                         A::SET_CURRENT_PED_WEAPON(c.actor, bestNow, true, 0, false, false, 4);
-                        grant_ammo_to_ped(c.actor, bestNow, hasSetAmmoByType, hasRecAmmo, hasRefill);
+                        // Retrying equip must not refill the same inventory each tick.
                     } else if (curW == bestNow) {
                         c.pendingEquipUntilMs = 0;
                     }
@@ -5096,7 +5345,7 @@ void run(void*) {
                         // Passenger drive-by: cycle weapon, aim and shoot from the window
                         if (in.weaponCyclePressed) {
                             cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
-                                               hasBestWpn, hasHeldWpn, hasSetAmmoByType, hasRecAmmo, hasRefill);
+                                               hasBestWpn, hasHeldWpn);
                         }
                         if ((in.aim || in.fire) && finite(cpos)) {
                             const bool freshAim = !c.wasAiming;
@@ -5104,7 +5353,7 @@ void run(void*) {
                             std::uint32_t w = clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn);
                             if (!is_firearm_weapon(w) && freshAim) {
                                 cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
-                                                   hasBestWpn, hasHeldWpn, hasSetAmmoByType, hasRecAmmo, hasRefill);
+                                                   hasBestWpn, hasHeldWpn);
                                 w = clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn);
                             }
                             if (is_firearm_weapon(w)) {
@@ -5127,7 +5376,7 @@ void run(void*) {
                                     c.lastAimTaskMs = tNow;
                                 }
                                 if (in.fire) {
-                                    fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet);
+                                    fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet, ammoNatives, infiniteAmmo, target);
                                 }
                             }
                         } else if (c.wasAiming) {
@@ -5142,7 +5391,7 @@ void run(void*) {
 
             if (in.weaponCyclePressed) {
                 cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
-                                   hasBestWpn, hasHeldWpn, hasSetAmmoByType, hasRecAmmo, hasRefill);
+                                   hasBestWpn, hasHeldWpn);
             }
 
             // --- Aiming, strafing and firing on foot (always-on clone auto-aim) ---
@@ -5214,7 +5463,7 @@ void run(void*) {
 
                 if (in.fire) {
                     fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt,
-                                      hasShootIgnore, hasShootBullet);
+                                      hasShootIgnore, hasShootBullet, ammoNatives, infiniteAmmo, target);
                 }
                 continue;
             } else if (c.wasAiming) {
@@ -5288,7 +5537,11 @@ void run(void*) {
                 loggedMode = healthBars;
                 loggedPlayers = players;
             }
-            if (coop_health::hud(healthBars)) append_health_hud(reticles, indicators);
+            if (ammoDisplay && players)
+                indicators.sample_ammo(equippedP1, protDeadNow, infiniteAmmo, ammoNatives,
+                                       hasGetCurWpn, hasHeldWpn, hasGunCheck, tNow);
+            if (players && (ammoDisplay || coop_health::hud(healthBars)))
+                append_health_hud(reticles, indicators, coop_health::hud(healthBars));
             constexpr std::int32_t kSkelHeadHash = static_cast<std::int32_t>(0x34C53E77u); // skel_head in build 1794606036
             const auto append_head_badge = [&](Ref ped, bool inVehNow, shvi::ui::Color accent, const char* label,
                                                const coop_health::Gauge& gauge) {

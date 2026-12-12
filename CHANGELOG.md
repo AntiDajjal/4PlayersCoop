@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Ammo Display** (Display, on by default) shows the equipped weapon's native ammo count by type, reload status, UNARMED or red OUT OF AMMO on the side HUD independently of Health Bars. The SDK lacks a verified equipped inventory UID for separate clip and reserve counts. Failed reads leave the count hidden.
+- **Infinite Ammo** (Gameplay, off by default) lets P2-P4 keep firing at zero and restores observed ammo consumption while retaining reloads. Both ammo settings persist in `coop.ini`. P1 keeps the original firing behavior.
 - P2-P4 can hold the right mouse button or C and press Q for the previous target or E for the next, on foot or as passengers. Each press switches once using the controller's target order, sticky lock and Friendly Fire rules. E still interacts outside aim and prioritizes escaping grabs.
 - Health Bars displays individual P1-P4 health in both the side HUD and the overhead tags by default. Switch modes or turn bars off from the co-op menu. The choice is saved in `coop.ini`.
 - Dynamic Camera can be enabled for solo play. Testing in the standard co-op launcher lets the main device control an active clone.
@@ -20,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Clone damage and ammo consumption** (validated in game). With Infinite Ammo off, P2-P4 use `_SHOOT_TRIGGER_AT_COORDS` for native consumption and reloads. Empty or unreadable stock blocks firing. The plugin saves the original aim and muzzle position and waits for the same ammo type to drop by one. Each confirmed round, including the last, permits one assisted volley through `SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY` or its basic variant. The plugin skips the volley if it detects a fresh native hit on the locked target and restores any second debit observed during the volley. Retrying an equip no longer refills ammunition.
+  - **Native limitations.** Assisted bullets alone can leave stock unchanged, while the trigger alone consumed ammo without dealing reliable damage. Dispatch success and `IS_PED_SHOOTING` cannot confirm consumption. Inventory updates can take several ticks. A pickup can mask a debit, and unconfirmed requests expire after 250 ms. Damage attribution can persist across hits, so the guard also checks target health. Free aim and late impacts lack reliable per-shot attribution. `SET_PED_AMMO_BY_TYPE` can replenish stock but cannot reliably reduce it.
 - Assigning the keyboard and mouse to P2-P4 now excludes P1 in the same frame, including after shortcut changes and clone creation. The launcher checks the LARP executable to prevent duplicate input from a mismatched host.
 - **M-04** A player’s device becomes available again when their actor or body disappears. Revivable players and pending spawns keep their assignments.
 - **M-05** Ctrl+7/8/9 now respect reserved devices and save assignments just like the co-op menu. Testing still transfers control temporarily.

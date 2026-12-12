@@ -21,6 +21,14 @@ Vec3 spinePosition{};
 int passengers = 3;
 int unavailableSeat = -2;
 Ref deadPed{};
+int ammoReads = 0, ammoWrites = 0, stock = 0;
+int triggerCalls = 0;
+bool targetHit = false;
+int targetHealth = 100;
+bool debitTrigger = false, failTrigger = false;
+bool debitRay = false, reloading = false, failAmmoRead = false;
+std::uint32_t equipped = 0;
+Ref ammoOwner{};
 int healthReads = 0, maxReads = 0;
 
 struct DamageCall {
@@ -73,9 +81,31 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
-    if (hash == shvi_engine_hash("GET_ENTITY_HEALTH")) {
+    if (hash == shvi_engine_hash("GET_CURRENT_PED_WEAPON") && equipped) {
+        *reinterpret_cast<std::uint32_t*>(args.at(2)) = equipped;
+        result[0] = 1;
+    } else if (hash == shvi_engine_hash("_GET_CURRENT_PED_WEAPON_AMMO_TYPE")) {
+        result[0] = 42;
+    } else if (hash == shvi_engine_hash("GET_PED_AMMO_TYPE_FROM_WEAPON")) {
+        result[0] = args.at(2) == 51 ? 42 : 0;
+    } else if (hash == shvi_engine_hash("GET_PED_AMMO_BY_TYPE")) {
+        ++ammoReads;
+        result[0] = stock;
+    } else if (hash == shvi_engine_hash("SET_PED_AMMO_BY_TYPE")) {
+        ++ammoWrites;
+        ammoOwner = {args.at(0), args.at(1)};
+        stock = std::max(stock, static_cast<int>(args.at(3)));
+    } else if (hash == shvi_engine_hash("IS_PED_RELOADING")) {
+        result[0] = reloading;
+    } else if (hash == shvi_engine_hash("MAKE_PED_RELOAD")) {
+        result[0] = 1;
+    } else if (hash == shvi_engine_hash("GET_MAX_AMMO_IN_CLIP")) {
+        result[0] = 2;
+    } else if (hash == shvi_engine_hash("GET_ENTITY_HEALTH")) {
         ++healthReads;
-        result[0] = 100;
+        result[0] = targetHealth;
+    } else if (hash == shvi_engine_hash("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY")) {
+        result[0] = targetHit;
     } else if (hash == shvi_engine_hash("GET_ENTITY_MAX_HEALTH")) {
         ++maxReads;
         result[0] = args.at(0) == 4 ? 400 : 200;
@@ -92,7 +122,17 @@ std::uint64_t* native_call() {
     } else if (hash == shvi_engine_hash("SET_PLAYER_SIMULATE_AIMING")) {
         if (args.at(0) != 3) std::abort();
         aimTransitions.push_back(args.at(1) != 0);
+    } else if (hash == shvi_engine_hash("_SHOOT_TRIGGER_AT_COORDS")) {
+        ++triggerCalls;
+        if (debitTrigger && !failTrigger && stock) --stock;
+        // A trigger request is not an assisted projectile.
+    } else if (hash == shvi_engine_hash("IS_PED_SHOOTING")) {
+        result[0] = debitTrigger;
+    } else if (hash == shvi_engine_hash("SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY")) {
+        if (args.at(4) != 35 || args.at(7) != args.at(12) || args.at(8) != args.at(13)) std::abort();
+        shotOwners.push_back({args.at(7), args.at(8)});
     } else if (hash == shvi_engine_hash("SHOOT_SINGLE_BULLET_BETWEEN_COORDS")) {
+        if (debitRay && stock) --stock;
         shotOwners.push_back({args.at(7), args.at(8)});
         std::memcpy(&shotStart.x, &args.at(0), 8);
         std::memcpy(&shotStart.z, &args.at(1), 4);
@@ -595,7 +635,7 @@ void test_dead_clone() {
     view.hasClones = true;
     view.cameraAvailable = true;
     menu.Update(view);
-    for (int i = 0; i < 8; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 10; ++i) menu.Handle(Action::Down); // P2 -> Revive
     const auto mode = menu.Handle(Action::Select);
     expect(mode && mode->operation == coop_menu::Operation::ToggleCloneRevive,
            "The main menu must expose the Manual/Auto revive option.");
@@ -721,15 +761,18 @@ void test_friendly_fire_aim() {
     expect(originResolver.resolve(protagonist).z == 0.5f, "Missing weapon must use the right hand.");
     originResolver.weaponEntity = true;
     muzzleIndex = 4;
+    equipped = weapon;
     for (auto now : {1000, 1010, 1300}) {
         fire_assisted_bullet(originResolver, protagonist, weapon, {}, shot, now, false, false, true);
         if (now != 1010) expect(shotStart.x == 3.5f && shotStart.z == 0.75f,
                                 "P1 must emit from the exact muzzle without a second forward offset.");
-        fire_clone_weapon(clones[0], weapon, {}, now, false, false, false, false, false, true);
+        fire_clone_weapon(clones[0], weapon, {}, now, false, false, false, false, false, true,
+                          {false, false, false, false, true}, true);
         expect(shotOwners.size() == (now == 1300 ? 4 : 2) &&
                same(shotOwners[0], protagonist) && same(shotOwners[1], clone),
                "P1 and P2 must fire immediately and only repeat after the cooldown.");
     }
+    equipped = 0;
     ProtagonistCombatState freeAim{};
     freeAim.wasAiming = true;
     freeAim.freeAimUntil = 1300;
@@ -856,9 +899,9 @@ void test_friendly_fire_aim() {
 void test_main_menu_layout() {
     using namespace shvi::ui;
     using coop_menu::Operation;
-    const std::array<const char*, 12> labels{
-        "P1", "P2", "P3", "P4", "Reunite team", "Dynamic camera", "Health Bars",
-        "Weapons & pickups", "Friendly Fire", "P2-P4 Revive", "Appearance borrowing", "Testing"};
+    const std::array<const char*, 14> labels{
+        "P1", "P2", "P3", "P4", "Reunite team", "Dynamic camera", "Health Bars", "Ammo Display",
+        "Weapons & pickups", "Friendly Fire", "Infinite Ammo", "P2-P4 Revive", "Appearance borrowing", "Testing"};
     for (int clones = 0; clones <= 3; ++clones) {
         coop_menu::View view{};
         view.hasClones = clones != 0;
@@ -867,14 +910,14 @@ void test_main_menu_layout() {
         coop_menu::Menu menu;
         menu.Update(view);
         menu.Handle(Action::Open);
-        const int total = clones ? 12 : 10;
+        const int total = clones ? 14 : 12;
         auto checkPosition = [&](int n) {
             const auto layout = menu.Layout();
             const auto count = std::to_string(n) + " / " + std::to_string(total);
             expect(std::any_of(layout.begin(), layout.end(), [&](const auto& cmd) { return cmd.text == count; }),
                    "Root counter must track selectable rows only.");
             constexpr const char* headings[]{"P L A Y E R S", "D I S P L A Y", "G A M E P L A Y", "A D V A N C E D"};
-            constexpr int starts[]{0, 5, 7, 10};
+            constexpr int starts[]{0, 5, 8, 12};
             int captions = 0, segments = 0, individual = 0;
             bool footer = false;
             for (const auto& cmd : layout) {
@@ -892,11 +935,11 @@ void test_main_menu_layout() {
                 if (cmd.color != Color{255, 255, 255, 76}) continue;
                 const int group = segments / 2;
                 expect(group < 4 && cmd.w > 0 && std::abs(cmd.h - 0.0018f) < 0.000001f &&
-                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * 0.037f + group * 0.018f)) < 0.00001f,
+                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.444f / 14) + group * 0.018f)) < 0.00001f,
                        "Split dividers must precede the correct rows.");
                 ++segments;
             }
-            expect(individual >= 6 && individual <= 8, "Only selection may hide individual dividers.");
+            expect(individual >= 8 && individual <= 10, "Only selection may hide individual dividers.");
             expect(captions == 4 && segments == 8 && footer, "Headings must fit inside the original list height.");
         };
         if (clones) {
@@ -914,17 +957,18 @@ void test_main_menu_layout() {
         checkPosition(total);
         menu.Handle(keys.Map(vk::Down));
         int position = 0;
-        for (int i = 0; i < 12; ++i) {
+        for (int i = 0; i < 14; ++i) {
             if (!clones && (i == 4 || i == 5)) continue;
             checkPosition(++position);
             const auto command = menu.Handle(keys.Map(vk::Return));
-            if (i == 4 || i == 5 || i == 6 || i == 8 || i == 9) {
+            if (i == 4 || i == 5 || i == 6 || i == 7 || i == 9 || i == 10 || i == 11) {
                 const auto expected = i == 4 ? Operation::Reunite : i == 5 ? Operation::Camera :
-                    i == 6 ? Operation::CycleHealthBars : i == 8 ? Operation::ToggleFriendlyFire :
+                    i == 6 ? Operation::CycleHealthBars : i == 7 ? Operation::ToggleAmmoDisplay :
+                    i == 9 ? Operation::ToggleFriendlyFire : i == 10 ? Operation::ToggleInfiniteAmmo :
                     Operation::ToggleCloneRevive;
                 expect(command && command->operation == expected, "Root action must match the selected label.");
             } else {
-                expect(!command && menu.IsOnTestingPage() == (i == 11), "Only Testing enables live control.");
+                expect(!command && menu.IsOnTestingPage() == (i == 13), "Only Testing enables live control.");
                 view.cameraSelected = !view.cameraSelected;
                 menu.Update(view);
                 const auto page = menu.Layout();
@@ -964,7 +1008,7 @@ void test_solo_camera_and_testing() {
     view.clones[1].state = coop_menu::SlotState::Active;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 11; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 13; ++i) menu.Handle(Action::Down);
     menu.Handle(Action::Select);
     menu.Handle(Action::Down);
     const auto control = menu.Handle(Action::Select);
@@ -996,7 +1040,7 @@ void test_friendly_fire_menu() {
     view.cameraAvailable = true;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 8; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 9; ++i) menu.Handle(Action::Down);
     const auto shows = [&](std::string_view text) {
         const auto layout = menu.Layout();
         return std::any_of(layout.begin(), layout.end(), [text](const auto& cmd) { return cmd.text == text; });
@@ -1021,14 +1065,178 @@ void test_friendly_fire_menu() {
            "Controller A must select the same Friendly Fire toggle after refreshing the menu.");
 }
 
+void test_ammo() {
+    const AmmoNatives natives{true, true, true, true, true, false, true, true};
+    const Ref player{1, 1};
+    std::vector<CloneSlot> clones(1);
+    auto& c = clones.front();
+    c.actor = {2, 2};
+    c.slotId = 2;
+    PlayerIndicators hud;
+    shvi::ui::DrawList draw;
+    auto render = [&](bool infinite = false, bool dead = false) {
+        hud.refresh(player, false, clones, {}, false, .016f);
+        hud.sample_ammo(51, dead, infinite, natives, true, false, true, 2000);
+        draw.clear();
+        append_health_hud(draw, hud, false);
+    };
+    equipped = 51;
+    stock = 0;
+    render();
+    expect(draw.size() == 6 && draw.back().text == "OUT OF AMMO" && draw.back().color.g < 100 &&
+           draw[4].text == "P4", "Ammo-only HUD uses stable slots and red for native zero.");
+    failAmmoRead = true;
+    render();
+    expect(draw.empty(), "Failed dispatch cannot report an empty inventory.");
+    failAmmoRead = false;
+    stock = 9;
+    reloading = true;
+    render();
+    expect(draw.back().text == "RELOAD 9", "A reload with stock is distinct from exhaustion.");
+    reloading = false;
+    equipped = joaat("WEAPON_UNARMED");
+    render();
+    expect(draw.back().text == "UNARMED", "Weapon changes discard old ammo.");
+    equipped = 51;
+    ammoReads = 0;
+    render(true);
+    expect(hud.slots[3].unlimited && !hud.slots[0].unlimited && draw[2].text == "9" &&
+           ammoReads == 1 && draw.size() > 6, "Infinity glyph belongs to clones only.");
+    render(false, true);
+    expect(draw.size() == 3 && draw.back().text == "9", "Dead protagonist has no stale ammo.");
+    ammoReads = 0;
+    hud.refresh(player, false, clones, {}, false, .016f);
+    draw.clear();
+    append_health_hud(draw, hud, false);
+    expect(draw.empty() && !ammoReads, "Both displays disabled skip reads and clear the previous row.");
+    auto fire = [&](int time, bool infinite) {
+        fire_clone_weapon(c, 51, {}, time, false, true, true, false, false, true, natives, infinite);
+    };
+    shotOwners.clear();
+    ammoWrites = triggerCalls = 0;
+    stock = 300;
+    debitTrigger = true;
+    fire(1000, false);
+    expect(stock == 299 && triggerCalls == 1 && shotOwners.empty() && c.pendingShot.immediate == 299,
+           "Finite mode uses just the clone trigger and reads its actual debit.");
+    observe_clone_shot(c, natives, false, 1005);
+    observe_clone_shot(c, natives, false, 1007);
+    expect(shotOwners.size() == 1 && same(shotOwners.front(), c.actor), "One confirmed ray from P4 only.");
+    fire(1010, false);
+    expect(stock == 299 && !ammoWrites && triggerCalls == 1, "Held input cannot charge a second time.");
+    debitTrigger = false;
+    fire(1300, false);
+    expect(stock == 299 && c.pendingShot.immediate == 299, "Dispatch alone cannot prove a shot.");
+    observe_clone_shot(c, natives, false, 1310);
+    observe_clone_shot(c, natives, false, 1320);
+    expect(c.pendingShot.type && shotOwners.size() == 1, "An unchanged tick is not a hit.");
+    --stock; // the mock engine posts the actual inventory change a frame later
+    observe_clone_shot(c, natives, false, 1340);
+    render();
+    expect(draw.back().text == "298" && !ammoWrites, "Delayed debit is never duplicated.");
+    fire(1600, false);
+    observe_clone_shot(c, natives, false, 1851);
+    expect(shotOwners.size() == 2 && stock == 298 && !ammoWrites, "A rejected trigger must not cost ammunition.");
+    failTrigger = true;
+    fire(1900, false);
+    failTrigger = false;
+    expect(!c.pendingShot.type && shotOwners.size() == 2 && !ammoWrites,
+           "A dispatch error cannot fall back to an extra ray or spend inventory.");
+    reloading = true;
+    fire(2200, false);
+    reloading = false;
+    failAmmoRead = true;
+    fire(2500, false);
+    failAmmoRead = false;
+    stock = 0;
+    fire(2800, false);
+    expect(triggerCalls == 4, "No finite trigger while reloading, on unreadable stock or at zero.");
+    stock = 1;
+    debitTrigger = true;
+    fire(3100, false);
+    observe_clone_shot(c, natives, false, c.lastShotMs + 16);
+    fire(3400, false);
+    expect(shotOwners.size() == 3 && stock == 0 && triggerCalls == 5 && !ammoWrites, "Pickup permits exactly one last round.");
+    debitTrigger = false;
+    fire(3700, true);
+    observe_clone_shot(c, natives, true, c.lastShotMs + 16);
+    expect(shotOwners.size() == 4 && !stock && !ammoWrites, "Infinite mode fires at zero without a grant.");
+    stock = 5;
+    debitRay = true;
+    fire(4000, true);
+    observe_clone_shot(c, natives, true, c.lastShotMs + 16);
+    expect(stock == 5 && ammoWrites == 1 && same(ammoOwner, c.actor), "Only restore the clone debit.");
+    fire(4300, true);
+    expect(shotOwners.size() == 5 && c.reloadUntilMs > 4300, "Unlimited reserve preserves reloads.");
+    debitRay = false;
+    fire(6400, true);
+    --stock;
+    observe_clone_shot(c, natives, true, c.lastShotMs + 16);
+    expect(stock == 5 && ammoWrites == 2, "A delayed clone debit is restored once.");
+    fire(6700, true);
+    stock = 8;
+    observe_clone_shot(c, natives, true, c.lastShotMs + 16);
+    expect(stock == 8 && ammoWrites == 2, "Preserve pickups across observation.");
+    debitTrigger = true;
+    fire(7000, false);
+    observe_clone_shot(c, natives, false, c.lastShotMs + 16);
+    expect(stock == 7 && ammoWrites == 2, "Live OFF stops restoration immediately.");
+    const Ref target{8, 2};
+    auto aimed = [&](int time) {
+        fire_clone_weapon(c, 51, {10, 2, 1}, time, false, true, true, false, true, true, natives, false, target);
+    };
+    const auto rays = shotOwners.size();
+    aimed(7300);
+    targetHit = true;
+    observe_clone_shot(c, natives, false, 7320);
+    expect(shotOwners.size() == rays && stock == 6, "Newly attributed native hit suppresses extra damage.");
+    aimed(7600);
+    targetHealth = 80;
+    observe_clone_shot(c, natives, false, 7620);
+    expect(shotOwners.size() == rays && stock == 5, "Repeated native damage must not stack with a ray.");
+    aimed(7900);
+    observe_clone_shot(c, natives, false, 7920);
+    expect(shotOwners.size() == rays + 1 && stock == 4, "Old attribution cannot suppress fresh assisted damage.");
+    targetHit = false;
+    targetHealth = 100;
+    debitRay = true;
+    fire(8200, false);
+    observe_clone_shot(c, natives, false, 8220);
+    expect(stock == 3 && ammoWrites == 3 && same(ammoOwner, c.actor), "Restore only a second synchronous debit.");
+    debitRay = false;
+    debitTrigger = false;
+    fire(8500, false);
+    stock = 9;
+    observe_clone_shot(c, natives, false, 8510);
+    expect(!c.pendingShot.type && shotOwners.size() == rays + 2 && stock == 9, "Pickup cancels ambiguous debit.");
+    clones.clear();
+    render();
+    expect(draw.empty(), "Last removal clears ammo too.");
+    clones.emplace_back();
+    clones.front().slotId = 2;
+    clones.front().actor = {3, 3};
+    stock = 17;
+    render();
+    expect(draw.back().text == "17", "A reused slot reads the new actor after a pickup or respawn.");
+    stock = 4;
+    render();
+    expect(draw.back().text == "4", "An external stock change must be visible on the next frame.");
+    equipped = 0;
+    shotOwners.clear();
+}
+
 void test_health_bars() {
     using namespace coop_health;
     using shvi::ui::Action;
     const auto dir = std::filesystem::current_path() / ("health-regression-" + std::to_string(now_ms()));
     expect(std::filesystem::create_directory(dir), "Create isolated health preferences.");
     const auto path = dir / "coop.ini";
+    expect(coop_menu::View{}.ammoDisplay && !coop_menu::View{}.infiniteAmmo, "Default ammo settings.");
     expect(load_health_bars(path) == Mode::Both, "Missing config defaults to Both.");
     std::ofstream(path) << "friendly_fire = on\nclone_revive = auto\n";
+    expect(save_coop_setting(path, "ammo_display", "off") && save_coop_setting(path, "infinite_ammo", "on") &&
+           coop_setting_is(path, "ammo_display", "off") && coop_setting_is(path, "infinite_ammo", "on"),
+           "Both ammo preferences round-trip in a legacy file.");
     expect(load_health_bars(path) == Mode::Both && parse("bogus") == Mode::Both, "Legacy and invalid default to Both.");
 
     coop_menu::Menu menu;
@@ -1350,7 +1558,28 @@ void test_clone_removal() {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    shvi_api api{};
+    api.size = sizeof(api);
+    api.log = [](const char*) {};
+    api.native_init = native_init;
+    api.native_push64 = native_push;
+    api.native_call = native_call;
+    api.native_exists = native_exists;
+    api.native_call_succeeded = [] {
+        if (failTrigger && hash == shvi_engine_hash("_SHOOT_TRIGGER_AT_COORDS")) return 0;
+        if (failAmmoRead && hash == shvi_engine_hash("GET_PED_AMMO_BY_TYPE")) return 0;
+        return removalMock && removalMock->failExistence && hash == shvi_engine_hash("DOES_ENTITY_EXIST") ? 0 : 1;
+    };
+    api.world_get_all = list_mock_peds;
+    shvi::api() = &api;
+    if (argc == 2 && std::string_view(argv[1]) == "--ammo") {
+        test_friendly_fire_damage();
+        test_friendly_fire_aim();
+        test_ammo();
+        std::puts("Ammo, assisted fire and P1 isolation checks passed.");
+        return 0;
+    }
     expect(test_input_page(), "The plugin must use a supported, coherent host input page and update its route.");
     test_protagonist_input();
     const auto pad = host_gamepad({0x0000800100ff1020, 0x7fff0000});
@@ -1365,18 +1594,6 @@ int main() {
         "Automatic and unassigned must remain distinct in the profile.");
     const auto borrow = coop_menu::Menu::AppearancePrompt(1, "Aim at an NPC");
     expect(borrow[1].text == "Borrow appearance for P3", "Confirmation must name the receiving clone.");
-    shvi_api api{};
-    api.size = sizeof(api);
-    api.log = [](const char*) {};
-    api.native_init = native_init;
-    api.native_push64 = native_push;
-    api.native_call = native_call;
-    api.native_exists = native_exists;
-    api.native_call_succeeded = [] {
-        return removalMock && removalMock->failExistence && hash == shvi_engine_hash("DOES_ENTITY_EXIST") ? 0 : 1;
-    };
-    api.world_get_all = list_mock_peds;
-    shvi::api() = &api;
     test_overlay_input();
     test_respawn_recovery();
     test_clone_removal();
@@ -1386,6 +1603,7 @@ int main() {
     test_team_aim_pose();
     test_friendly_fire_menu();
     test_health_bars();
+    test_ammo();
     test_main_menu_layout();
     test_solo_camera_and_testing();
     test_slow_clone_creation();
