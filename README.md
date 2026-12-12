@@ -2,7 +2,7 @@
 
 Experience GTA VI Story Mode with up to three friends through shared-screen cooperative gameplay. Play locally on the same PC or remotely using input-streaming tools, without dedicated multiplayer servers.
 
-**v1.1.0 is in feature freeze and has not been released.** These instructions describe the upcoming stable build. Choose the matching version on [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases) before installing.
+**4PlayersCoop v1.1.0 for LarpCity 1.2.4.** Choose the matching version on [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases) before installing.
 
 [Installation](#clean-installation) · [Upgrade](#upgrading-from-v100) · [Full controls](CONTROLS.md) · [Changelog](CHANGELOG.md) · [Support](#support-and-bug-reports)
 
@@ -43,7 +43,7 @@ Co-op runs in offline Story Mode. Everyone shares one view. Remote desktop tools
 ## Clean installation
 
 1. Set up LarpCity 1.2.4 in a fresh folder. Run its `configure.cmd` and confirm that `game-dir.txt` points to the folder containing the game executable. Check that Story Mode starts, then close it.
-2. Download `4PlayersCoop-v1.1.0-Windows-x64.zip` and the release's `SHA256SUMS.txt` from [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases) when available. In PowerShell, run `Get-FileHash .\4PlayersCoop-v1.1.0-Windows-x64.zip -Algorithm SHA256` and compare the result with the ZIP's entry. Stop if they differ.
+2. Download `4PlayersCoop-v1.1.0-Windows-x64.zip` and the release's `SHA256SUMS.txt` from [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases). In PowerShell, run `Get-FileHash .\4PlayersCoop-v1.1.0-Windows-x64.zip -Algorithm SHA256` and compare the result with the ZIP's entry. Stop if they differ.
 3. Extract the **entire Windows ZIP** into LarpCity. You should see `Play-Coop.cmd`, `PROVENANCE.json` and the ZIP's own `SHA256SUMS.txt` beside `game-dir.txt`. Keep the downloaded outer checksum file elsewhere.
 4. Run **Play-Coop.cmd**. Once you can move in Story Mode, press **F8** and select **P2 → Create P2**.
 
@@ -51,10 +51,11 @@ The launcher checks the packaged host (`bin/larp-coop.exe`), core (`runtime/shvi
 
 ## Upgrading from v1.0.0
 
-1. Close the game and launcher. Back up the old installation outside the destination folder. Keep **all of `profile/`**, including saves under `profile/data/` and `coop-input.cfg` there if present. Also keep `cache/`, any separate LARP `data/` or custom save and cache folders, `options.ini`, `game-dir.txt` and `runtime/shvi/coop.ini`.
-2. Install into a fresh LarpCity 1.2.4 folder as above. **Before the first co-op launch**, copy your profile and cache back to their original relative paths. The launcher uses `profile/data/` for game data and `cache/` for LARP. Check any custom paths and settings against the new installation.
-3. Compare your old `coop.ini` with the new one. Transfer supported preferences into the new file, keeping new keys and defaults. Avoid duplicate keys. Leave the new launcher, binaries, manifests and remaining runtime files intact.
-4. Load a familiar save and check devices and menu preferences. Keep the backup until you have verified your progress.
+1. Close the game and launcher. Back up the entire old installation outside the destination. Include all of `profile/` (saves and device assignments in `profile/data/`, including `coop-input.cfg` if present), `runtime/shvi/coop.ini` and the LarpCity files `controls.ini`, `options.ini`, `game-dir.txt`, `cache/` and `data/`. Back up any custom save or cache locations too.
+2. Follow clean installation steps 1 through 3 in a fresh LarpCity 1.2.4 folder. Before starting co-op, copy the old `profile/` beside the new `Play-Coop.cmd`. Restore `controls.ini`, `options.ini` and `game-dir.txt` beside it and verify the game path. If the old setup had a nested `LarpCity/`, take these files and the cache from there. Keep standalone LARP data separate from the co-op profile. If you used a custom save location, copy the active save tree into `profile/data/` preserving its layout.
+3. To reuse shader precompilation on a compatible setup, copy the entire saved cache into the new `cache/` beside `Play-Coop.cmd`, including `shaders/` and `pipelines/`. Avoid mixing caches. Compatibility across LARP versions is not guaranteed. If unsure or if loading fails, close the game, move the restored cache aside and let LARP rebuild it.
+4. Compare your old `coop.ini` with the new one. Transfer supported preferences into the new file, keeping new keys and defaults. Avoid duplicate keys. Leave the new launcher, binaries, manifests and remaining runtime files intact.
+5. Start `Play-Coop.cmd`, load a familiar save and check controls, device assignments and menu preferences. Keep the backup until you have verified your progress.
 
 ## Mod Menu and configuration
 

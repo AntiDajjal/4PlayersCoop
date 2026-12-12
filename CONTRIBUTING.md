@@ -1,6 +1,6 @@
 # Contributing to 4PlayersCoop
 
-Use [GitHub Issues](https://github.com/vyksav/4PlayersCoop/issues) for technical support, bug reports and feature proposals. Follow the [reporting checklist](README.md#support-and-bug-reports). During the v1.1.0 feature freeze, keep new feature proposals separate from release fixes.
+Use [GitHub Issues](https://github.com/vyksav/4PlayersCoop/issues) for technical support, bug reports and feature proposals. Follow the [reporting checklist](README.md#support-and-bug-reports). Keep new feature proposals separate from release fixes.
 
 ## Repository Layout
 
