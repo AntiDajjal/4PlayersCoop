@@ -2,6 +2,10 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+- Added a local VODKA 0.7.3 host experiment for two players with XInput and native PlayStation HID. See [the test guide](docs/VODKA.md).
+
 ## [1.1.0]
 
 ### Added

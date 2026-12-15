@@ -4,6 +4,10 @@
 
 P1 is the native Story Mode protagonist. P2, P3 and P4 are co-op characters with their own controls. PlayStation labels assume the standard button layout exposed to the host.
 
+For the [local VODKA test](docs/VODKA.md), choose explicit slots.
+With one DualShock 4, set P1 to Keyboard first and give Controller 1 to P2.
+F8 opens COOP. Use F10 for VODKA settings, including vehicle auto-centering.
+
 ## Mod Menu
 
 | Action | Keyboard | Xbox | PlayStation |

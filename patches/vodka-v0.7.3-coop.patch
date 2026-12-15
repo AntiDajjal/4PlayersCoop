@@ -1,0 +1,292 @@
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -14,6 +14,8 @@
+ mod mods;
+ mod pieces;
+ mod run;
++#[cfg(windows)]
++mod scripthook_host;
+ mod shader;
+ mod subrender;
+ mod translate;
+--- a/crates/larp-hle/src/modules/gameinput/mnk.rs
++++ b/crates/larp-hle/src/modules/gameinput/mnk.rs
+@@ -1726,7 +1726,8 @@
+ }
+ 
+ pub(crate) fn native_actions_enabled() -> bool {
+-    load_bindings().is_some_and(|b| b.native_actions.enabled)
++    !super::coop_input::route().is_some_and(|r| r != super::coop_input::Route::Keyboard)
++        && load_bindings().is_some_and(|b| b.native_actions.enabled)
+ }
+ 
+ pub(crate) fn set_native_actions_enabled(on: bool) -> Result<PathBuf, String> {
+@@ -2916,7 +2917,7 @@
+                         }
+                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
+                     }
+-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
++                    0x77 /* VK_F8 */ if !super::coop_enabled() && crate::vehicle::auto_center_hook_active() => {
+                         let next = crate::vehicle::cycle_auto_center();
+                         let _ = set_vehicle_auto_center_mode(next);
+                     }
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -31,7 +31,132 @@
+ use super::xgameruntime::{HRESULT, S_OK};
+ use crate::{HleExport, HleModule};
+ 
++mod coop_input;
+ mod feedback;
++
++fn coop_enabled() -> bool {
++    static ENABLED: LazyLock<bool> =
++        LazyLock::new(|| std::env::var_os("VICTORY_SCRIPTHOOK").as_deref() == Some("1".as_ref()));
++    *ENABLED
++}
++
++// Preserve each live connection's logical slot across report reordering.
++// A host index and a HID connection ID are separate namespaces.
++#[derive(Default)]
++struct CoopSlots([Option<MotorTarget>; PADS]);
++
++impl CoopSlots {
++    fn sample(
++        &mut self,
++        host: &[Option<PadState>; PADS],
++        reports: &[(u64, PadState)],
++    ) -> [Option<PadState>; PADS] {
++        let previous = self.0;
++        let sources = host.iter().enumerate()
++            .filter_map(|(i, pad)| pad.map(|p| (MotorTarget::Host(i), p)))
++            .chain(reports.iter().map(|&(id, p)| (MotorTarget::Hid(id), p)));
++        for source in &mut self.0 {
++            if !sources.clone().any(|(id, _)| Some(id) == *source) {
++                *source = None;
++            }
++        }
++        let mut pads = [None; PADS];
++        for (id, pad) in sources {
++            let slot = self.0.iter().position(|s| *s == Some(id))
++                .or_else(|| self.0.iter().position(Option::is_none));
++            if let Some(i) = slot {
++                self.0[i] = Some(id);
++                pads[i] = Some(pad);
++            }
++        }
++        if self.0 != previous {
++            eprintln!("COOP slots (Controller 1..4): {:?}", self.0);
++        }
++        pads
++    }
++
++    fn route(&self, pads: &mut [Option<PadState>; PADS], route: Option<coop_input::Route>,
++             targets: &mut Vec<MotorTarget>) {
++        use coop_input::Route;
++        targets.clear();
++        let target = match route {
++            Some(Route::Controller(i)) => self.0[i],
++            Some(Route::Keyboard | Route::Muted) => None,
++            None => self.0.iter().flatten().copied().next(),
++        };
++        targets.extend(target);
++        if let Some(route) = route {
++            route.apply(pads);
++        }
++    }
++}
++
++#[test]
++fn coop_native_pad_is_visible_with_keyboard_p1() {
++    let mut slots = CoopSlots::default();
++    let a = PadState { left_x: -1.0, buttons: A, ..Default::default() };
++    let mut pads = slots.sample(&[None; PADS], &[(42, a)]);
++    assert_eq!(pads, [Some(a), None, None, None]);
++    let mut targets = Vec::new();
++    slots.route(&mut pads, Some(coop_input::Route::Keyboard), &mut targets);
++    assert_eq!(joined_input(playstation::Mode::Both, &pads, None), PadState::default());
++    assert!(targets.is_empty());
++}
++
++#[test]
++fn coop_isolates_simultaneous_pads_and_motor_targets() {
++    use coop_input::Route::*;
++    use MotorTarget::*;
++    let a = PadState { left_x: -1.0, buttons: A, ..Default::default() };
++    let b = PadState { left_x: 1.0, buttons: B, ..Default::default() };
++    let mut slots = CoopSlots::default();
++    let mut targets = Vec::new();
++    let empty = [None; PADS];
++    slots.sample(&empty, &[(42, a), (57, b)]);
++    let both = slots.sample(&empty, &[(57, b), (42, a)]);
++    assert_eq!(both, [Some(a), Some(b), None, None]);
++    for (route, expected, motor) in [
++        (Controller(0), a, Some(Hid(42))),
++        (Controller(1), b, Some(Hid(57))),
++        (Controller(2), PadState::default(), None),
++        (Muted, PadState::default(), None),
++        (Keyboard, PadState::default(), None),
++    ] {
++        let mut pads = both;
++        slots.route(&mut pads, Some(route), &mut targets);
++        assert_eq!(joined_input(playstation::Mode::Both, &pads, None), expected);
++        assert_eq!(targets, motor.into_iter().collect::<Vec<_>>());
++    }
++    assert_eq!(slots.sample(&empty, &[(57, b)]), [None, Some(b), None, None]);
++    assert_eq!(slots.sample(&empty, &[(57, b), (77, a)]), both);
++    let mut mixed = slots.sample(&[None, None, Some(a), None], &[(57, b)]);
++    assert_eq!(mixed, both);
++    slots.route(&mut mixed, Some(Controller(0)), &mut targets);
++    assert_eq!(targets, [Host(2)]);
++    assert_eq!(mixed, [Some(a), None, None, None]);
++}
++
++#[cfg(windows)]
++#[test]
++#[ignore = "requires a connected native PlayStation controller"]
++fn coop_connected_hid_bridge() {
++    assert!(coop_enabled());
++    let mut slots = CoopSlots::default();
++    let mut auto = AutoHid::default();
++    let mut reports = Vec::new();
++    for _ in 0..60 {
++        auto.sample_into(playstation::Mode::Both, &[None; PADS], &[false; PADS],
++                         &mut reports, playstation::pads_into);
++        let pads = slots.sample(&[None; PADS], &reports);
++        coop_input::exchange(&pads);
++        if pads[0].is_some() {
++            eprintln!("COOP native HID reports: {}", reports.len());
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    panic!("No active native PlayStation report");
++}
+ mod haptics;
+ pub(crate) mod menumouse;
+ pub mod mnk;
+@@ -1642,13 +1767,14 @@
+         larp_gpu::queue::on_present(stats::presented);
+         let mut auto = AutoHid::default();
+         let mut reports = Vec::new();
+-        hub.poll(&mut auto, &mut reports);
++        let mut slots = CoopSlots::default();
++        hub.poll(&mut auto, &mut reports, &mut slots);
+         std::thread::spawn(move || {
+             larp_tracy::thread_name("gameinput: poll");
+             super::placement::title_thread();
+             loop {
+                 std::thread::sleep(POLL);
+-                hub.poll(&mut auto, &mut reports);
++                hub.poll(&mut auto, &mut reports, &mut slots);
+             }
+         });
+         std::thread::spawn(move || {
+@@ -1691,10 +1817,12 @@
+     }
+ 
+     /// Reads the host once; device callbacks run on the calling thread.
+-    fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
++    fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>, slots: &mut CoopSlots) {
+         stats::poll_begins();
+-        let mode = playstation::mode();
+-        let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
++        // Both reads the unmerged HID reports, without single-player takeover heuristics.
++        let coop = coop_enabled();
++        let mode = if coop { playstation::Mode::Both } else { playstation::mode() };
++        let (mut pads, mut host_ids, mut ps_slots, keys, scripted, script_b) = {
+             let asked = Instant::now();
+             let mut source = lock(&self.source);
+             let wait = asked.elapsed();
+@@ -1710,6 +1838,41 @@
+             (pads, host_ids, ps_slots, keys, scripted, script_b)
+         };
+         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
++        let mut route = None;
++        if coop {
++            pads = slots.sample(&pads, reports);
++            // HID is now represented in pads. Never merge the first report back into P1.
++            reports.clear();
++            route = coop_input::exchange(&pads);
++            let source = |i| match route {
++                Some(coop_input::Route::Controller(slot)) if i == 0 => slots.0[slot],
++                None => slots.0[i],
++                _ => None,
++            };
++            host_ids = std::array::from_fn(|i| match source(i) {
++                Some(MotorTarget::Host(j)) => host_ids[j],
++                Some(MotorTarget::Hid(id)) => id as u32,
++                None => 0,
++            });
++            ps_slots = std::array::from_fn(|i| match source(i) {
++                Some(MotorTarget::Host(j)) => ps_slots[j],
++                Some(MotorTarget::Hid(_)) => true,
++                None => false,
++            });
++            static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
++            let mask = pads.iter().enumerate().fold(0u32, |m, (i, p)| m | (u32::from(p.is_some()) << i));
++            let selected = match route {
++                None => 0,
++                Some(coop_input::Route::Keyboard) => 1,
++                Some(coop_input::Route::Muted) => 2,
++                Some(coop_input::Route::Controller(i)) => 3 + i as u32,
++            };
++            let state = (selected << 8) | mask;
++            if LAST.swap(state, Ordering::Relaxed) != state {
++                eprintln!("COOP input: connected={mask:04b} P1={route:?}");
++            }
++        }
++
+         {
+             let mut targets = lock(&self.motor_targets);
+             if mode == playstation::Mode::Native {
+@@ -1719,11 +1882,17 @@
+                     tracing::info!(active, "native PlayStation input");
+                 }
+             }
+-            auto.motor_targets(mode, &pads, reports, &mut targets);
++            if coop {
++                slots.route(&mut pads, route, &mut targets);
++            } else {
++                auto.motor_targets(mode, &pads, reports, &mut targets);
++            }
+         }
+         let activity = host_activity(&pads, &ps_slots);
+         let physical_zero = pads[0];
+-        pads[0] = scripted;
++        if !coop {
++            pads[0] = scripted;
++        }
+         let hid = reports.first().copied();
+         let hid_ps_pad = hid.map(|(_, pad)| pad);
+         let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
+@@ -1745,7 +1914,8 @@
+             Default::default()
+         };
+         let (pad, keys) = menu_input(host_pad, perf_key(keys), back);
+-        let events = self.state().poll(&self.devices, pad, keys);
++        let pad_only = route.is_some_and(|r| r != coop_input::Route::Keyboard);
++        let events = self.state().poll(&self.devices, pad, keys, pad_only);
+         stats::polled();
+         self.deliver(events);
+     }
+@@ -1788,7 +1958,7 @@
+ impl State {
+     /// A poll's state for the two devices: `pad` the host's pads joined,
+     /// `keys` the keyboard's.
+-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
++    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>, pad_only: bool) -> Vec<Event> {
+         let now = now();
+         let mut events = std::mem::take(&mut self.pending);
+         // One hold decision covers the whole poll. Keep sampling the mouse to
+@@ -1800,8 +1970,9 @@
+         // when it is on (`mnk`), with a host pad or without; else the fixed
+         // table's keys until a host pad has pressed something (with a pad
+         // in the user's hands the keyboard is a keyboard).
++        let keys = if pad_only { Vec::new() } else { keys };
+         let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
+-            _ if holding => (PadState::default(), false),
++            _ if holding || pad_only => (PadState::default(), false),
+             Some(sample) => (sample.pad, sample.retain_taps),
+             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
+             None => (fallback(&keys), false),
