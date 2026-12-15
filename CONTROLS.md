@@ -6,6 +6,8 @@ P1 is the native Story Mode protagonist. P2, P3 and P4 are co-op characters with
 
 For the [local VODKA test](docs/VODKA.md), choose explicit slots.
 With one DualShock 4, set P1 to Keyboard first and give Controller 1 to P2.
+In VODKA COOP, the first clone should enable Dynamic camera automatically.
+The custom first-person FOV setting is inactive while COOP is loaded.
 F8 opens COOP. Use F10 for VODKA settings, including vehicle auto-centering.
 
 ## Mod Menu

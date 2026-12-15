@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REV = "bd9b7c28d36625fc541f960445a4099ea6f001ff"
 RELEASE = "7ce334bee66ffcace2891b890b36960861c4e4b0"
 ZIP_SHA = "d0de64e46e6bf94604fb63b93d0cbfb317afed0f3459c5cfbc023a9eb6982220"
+HOST_BUILD = "coop-camera-v3"
 TARGET = "x86_64-pc-windows-msvc"
 SOURCE_SHA = "ec066c88432460f7bdad643d4012c275e16d980a36bfcebdeb80ce75ab67ff91"
 CORE_PATCH = "patches/shvi-idle-overlay.patch"
@@ -69,7 +70,7 @@ def build_core(archive, work):
 
 def build_host(host):
     env = dict(os.environ, RUSTFLAGS="-C target-cpu=x86-64-v3", CARGO_PROFILE_RELEASE_LTO="fat",
-               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1", VODKA_BUILD_ID="coop-hid-v3",
+               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1", VODKA_BUILD_ID=HOST_BUILD,
                CARGO_TARGET_DIR=str(host / "target"))
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "larp", "--target", TARGET],
@@ -84,7 +85,10 @@ def stage(host, release, portable, core):
     exe = host / "target" / TARGET / "release/vodka.exe"
     if not exe.is_file():
         raise FileNotFoundError(exe)
-    if b"VODKA-CPU:x86-64-v3;" not in exe.read_bytes() or b"coop perf:" not in core.read_bytes():
+    binary = exe.read_bytes()
+    if f"VODKA-BUILD-ID:{HOST_BUILD};".encode() not in binary:
+        raise ValueError(f"Expected host build {HOST_BUILD}")
+    if b"VODKA-CPU:x86-64-v3;" not in binary or b"coop perf:" not in core.read_bytes():
         raise ValueError("Expected the v3 host and instrumented local core")
     deployed = portable / "vodka-coop.exe"
     runtime = portable / "coop-runtime"
@@ -101,7 +105,7 @@ def stage(host, release, portable, core):
     files = [deployed, runtime / "shvi/shvi_core.dll", runtime / "shvi/plugins/story_probe.asi",
              runtime / "shvi/natives/1794606036.json"]
     manifest = dict(vodka=REV, coop=RELEASE, abi="1.8", windowsZip=ZIP_SHA, sourceZip=SOURCE_SHA,
-                    input="native HID + XInput", hostBuild="coop-hid-v3",
+                    input="native HID + XInput", hostBuild=HOST_BUILD,
                     patches={p: digest(ROOT / p) for p in [*PATCHES, CORE_PATCH]},
                     files={p.relative_to(portable).as_posix(): digest(p) for p in files})
     (runtime / "local.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
@@ -118,6 +122,8 @@ if __name__ == "__main__":
     host = ROOT / "probe/build/vodka-local"
     prepare(args.repo, host)
     build_host(host)
+    subprocess.run(["cargo", "test", "--locked", "-p", "larp", "--bin", "vodka",
+                    "first_person_fov::"], cwd=host, check=True)
     source = args.release.with_name("4PlayersCoop-v1.1.0-Corresponding-Source.zip")
     core = build_core(source, ROOT / "probe/build/vodka-core")
     subprocess.run(["cargo", "test", "--locked", "-p", "larp-hle", "--lib", "gameinput::"],

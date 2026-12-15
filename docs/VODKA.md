@@ -75,5 +75,18 @@ play-*.out.log for host output, and coop-runtime/shvi/shvi.log for
 The settings file data/coop-input.cfg belongs to the portable profile.
 The two launches share this test profile and cache. The stock host ignores COOP.
 The first XInput-only build loaded the plugin and spawned P2 but missed a
-USB DualShock 4. The player confirmed movement after the HID fix. The dynamic camera is
-pending separately (SHVI reported a gameplay frame signature mismatch).
+USB DualShock 4. The player confirmed movement after the HID fix.
+
+## Dynamic camera check
+
+VODKA redirects the scene camera call for its first-person field of view
+override even in third person. SHVI checks the original call before installing
+the shared camera. The COOP launcher leaves that call intact for SHVI.
+The custom first-person FOV override is inactive throughout COOP, including
+solo play. Control and stock VODKA retain the override.
+
+Start a fresh COOP session on foot. Create P2 and check that Dynamic camera
+turns on automatically. Move apart and back together, then toggle Ctrl+6
+off and on. Remove P2 and check that the original camera returns.
+In shvi.log, look for "scene camera, control heading and viewport hooks installed".
+In-game verification of this fix is pending.
