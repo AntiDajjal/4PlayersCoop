@@ -8,19 +8,19 @@ For the [local VODKA test](docs/VODKA.md), choose explicit slots.
 With one DualShock 4, set P1 to Keyboard first and give Controller 1 to P2.
 In VODKA COOP, the first clone should enable Dynamic camera automatically.
 The custom first-person FOV setting is inactive while COOP is loaded.
-F8 opens COOP. Use F10 for VODKA settings, including vehicle auto-centering.
+F8 opens COOP. In VODKA COOP, F6 also toggles Dynamic camera and Shift+F6 toggles cursor lock. Use F10 for VODKA settings, including vehicle auto-centering.
 
 ## Mod Menu
 
 | Action | Keyboard | Xbox | PlayStation |
 | --- | --- | --- | --- |
 | Open or close | F8 | RB + D-pad Left or click both sticks | R1 + D-pad Left or L3 + R3 |
-| Move up or down | Up / Down arrows | D-pad or left stick | D-pad or left stick |
+| Move up or down | Up / Down arrows | D-pad | D-pad |
 | Select or change a setting | Enter | A | Cross |
 | Back or close at root | Backspace | B | Circle |
 | Browse highlighted NPCs in the appearance picker | Left / Right arrows | D-pad Left / Right | D-pad Left / Right |
 
-Most menu pages suspend gameplay input. The **Testing** page keeps movement live. Close the menu before trying normal gameplay controls.
+Movement stays live while the COOP menu is open. Use the arrow keys or D-pad for navigation and WASD or the left stick for movement. Close the menu to restore buttons shared with navigation. **Testing** can temporarily transfer P1's controls.
 
 ## Device assignments
 
@@ -92,9 +92,11 @@ P2–P4 can switch on foot or as passengers with either camera. During a close a
 
 ## Vehicles
 
-**P1** follows the game's driving prompts. Use the left stick to steer and RT / R2 to accelerate or LT / L2 to brake. With LARP keyboard driving enabled, use A / D to steer, W / S for the pedals and Space for the handbrake during normal driving.
+**P1** follows the game's driving prompts. Near a teammate's car, use F, Y or Triangle to take a free passenger seat. Use the left stick to steer and RT / R2 to accelerate or LT / L2 to brake. With LARP keyboard driving enabled, use A / D to steer, W / S for the pedals and Space for the handbrake during normal driving.
 
 For P2–P4, approach a vehicle and press F, Y or Triangle. Seat availability determines whether you drive or ride. Press the same button to exit.
+
+From the front passenger seat, if the driver seat is empty, press your accelerate control (`W` on keyboard without `Ctrl`, or `RT` / `R2` on gamepad without aiming) to move across to the wheel.
 
 | P2–P4 driver action | Keyboard | Xbox | PlayStation |
 | --- | --- | --- | --- |

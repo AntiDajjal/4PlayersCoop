@@ -293,6 +293,10 @@ struct CloneInput {
     bool boost = false;
 };
 
+void reserve_menu_buttons(CloneInput& in) {
+    in.sprint = in.handbrake = in.interactPressed = in.weaponCyclePressed = false;
+}
+
 // Keep the original aim and muzzle while the engine posts the ammo debit.
 struct CloneRay {
     Vec3 from{}, aim{};
@@ -364,9 +368,14 @@ struct CloneSlot {
     Ref targetVeh{};
     int targetSeat = -2;
     std::uint64_t targetVehUntilMs = 0;
+    // Keep a short driver reservation across a transient empty seat report.
+    Ref recentDriverVeh{};
+    std::uint64_t recentDriverUntilMs = 0;
     Ref assignedVeh{};
     int assignedSeat = -2;
     std::uint64_t assignedVehUntilMs = 0;
+    bool prevPassengerAccel = false;
+    std::uint64_t shuffleUntilMs = 0;
 };
 
 struct ProtagonistCombatState {
@@ -395,6 +404,17 @@ std::atomic<bool> g_reqToggleCam{false};
 std::atomic<bool> g_reqToggleMenu{false};
 std::atomic<bool> g_menuAvailable{false};
 std::atomic<bool> g_menuOpen{false};
+
+void publish_menu_open(bool open) {
+    if (g_menuOpen.exchange(open) != open)
+        SetEnvironmentVariableA("LARP_COOP_MENU_OPEN", open ? "1" : "0");
+}
+
+bool take_host_request(const char* name) {
+    char value[2]{};
+    return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == '1' &&
+           SetEnvironmentVariableA(name, "0") != 0;
+}
 shvi::ui::InputQueue g_menuInput(shvi::ui::KeyMap{{}});
 std::atomic<bool> g_reqCycleDemo{false};
 std::atomic<bool> g_reqCycleDev1{false};
@@ -2643,6 +2663,7 @@ private:
 };
 
 constexpr int kDriverSeat = -1;
+constexpr int kFrontPassengerSeat = 0;
 constexpr int kVehicleEntryTimeoutMs = 8000;
 
 void clear_clone_veh_target(CloneSlot& c) {
@@ -2890,6 +2911,21 @@ bool seat_occupied(Ref vehicle, int seat, Ref except = {}) {
     return valid(occupant) && !same(occupant, except) && A::DOES_ENTITY_EXIST(occupant);
 }
 
+// The title can report an actor as in the vehicle before assigning a seat.
+// Only redirect an unseated rider when a teammate actually owns the wheel.
+bool unseated_rider(Ref vehicle, Ref actor, Ref player, const std::vector<CloneSlot>& clones) {
+    const Ref driver = A::GET_PED_IN_VEHICLE_SEAT(vehicle, kDriverSeat);
+    if (!valid(driver) || same(driver, actor)) return false;
+    if (!same(driver, player) && std::none_of(clones.begin(), clones.end(),
+        [&](const CloneSlot& c) { return same(c.actor, driver); })) return false;
+    const int count = std::clamp(A::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle), 0, 16);
+    for (int seat = 0; seat < count; ++seat) {
+        const Ref occupant = A::GET_PED_IN_VEHICLE_SEAT(vehicle, seat);
+        if (!dispatched() || same(occupant, actor)) return false;
+    }
+    return count > 0;
+}
+
 bool seat_free(Ref vehicle, int seat, bool hasSeatFree) {
     return !seat_occupied(vehicle, seat) && (!hasSeatFree || A::IS_VEHICLE_SEAT_FREE(vehicle, seat));
 }
@@ -2913,8 +2949,11 @@ bool seat_reserved(Ref vehicle, int seat, const VehicleApproach& playerApproach,
                    const std::vector<CloneSlot>& clones, Ref actor, std::uint64_t now) {
     if (same(playerApproach.vehicle, vehicle) && playerApproach.seat == seat) return true;
     for (const auto& clone : clones) {
-        if (!same(clone.actor, actor) && same(clone.targetVeh, vehicle) &&
-            clone.targetSeat == seat && now < clone.targetVehUntilMs) return true;
+        if (same(clone.actor, actor)) continue;
+        if (same(clone.targetVeh, vehicle) && clone.targetSeat == seat && now < clone.targetVehUntilMs) return true;
+        if (same(clone.assignedVeh, vehicle) && clone.assignedSeat == seat && now < clone.assignedVehUntilMs) return true;
+        if (seat == kDriverSeat && same(clone.recentDriverVeh, vehicle) && now < clone.recentDriverUntilMs)
+            return true;
     }
     return false;
 }
@@ -2938,14 +2977,243 @@ std::optional<int> choose_vehicle_seat(Ref vehicle, bool hasSeatFree,
     return free_passenger_seat(vehicle, hasSeatFree, playerApproach, clones, actor, now);
 }
 
-struct ProtectedDriver {
-    Ref vehicle{};
+// Only a new routed input edge can start a passenger task. Vehicle approach,
+// jacking and seat changes can end it, never trigger another entry.
+constexpr std::uint64_t kPassengerFallbackDelayMs = 650;
+
+bool refresh_driver_idle(bool protectedDriver, int action, std::uint64_t last, std::uint64_t now) {
+    return protectedDriver && action == 0 && now - last >= 220;
+}
+
+struct PassengerBoarding {
+    VehicleApproach reserved{};
     Ref driver{};
-    int doorLockStatus = 0;
-    bool playerLock = false;
-    std::uint64_t lastAtWheelMs = 0;
-    std::uint64_t returnDriverUntilMs = 0;
+    std::uint64_t started = 0, deadline = 0;
+    bool fallbackUsed = false;
+    bool observedEntry = false;
+
+    bool pending() const { return valid(reserved.vehicle); }
+
+    bool begin(bool requested, Ref car, int seat, Ref wheel, std::uint64_t now) {
+        if (!requested || pending() || !valid(car) || seat < 0 || !valid(wheel)) return false;
+        reserved = {car, seat};
+        driver = wheel;
+        started = now;
+        fallbackUsed = observedEntry = false;
+        deadline = now + kVehicleEntryTimeoutMs;
+        return true;
+    }
+
+    enum class Result { Idle, Waiting, FallbackSeat, Seated, Cancel, Ended };
+
+    Result observe(std::uint64_t now, Ref currentCar, bool seated, bool driverPresent, bool jacking, bool approaching = false) {
+        if (!pending()) return Result::Idle;
+        if (valid(currentCar) && !same(currentCar, reserved.vehicle)) {
+            *this = {};
+            return Result::Ended;
+        }
+        if (seated || jacking || !driverPresent || now >= deadline) {
+            *this = {};
+            if (seated) return Result::Seated;
+            return valid(currentCar) ? Result::Ended : Result::Cancel;
+        }
+        observedEntry |= approaching;
+        if (!observedEntry && !fallbackUsed && !valid(currentCar) && now - started >= kPassengerFallbackDelayMs) {
+            fallbackUsed = true;
+            return Result::FallbackSeat;
+        }
+        return Result::Waiting;
+    }
 };
+
+// Verify the driver's identity after the old ejection delay without reseating anyone.
+struct PassengerWatch {
+    Ref car{}, driver{};
+    int seat = -2;
+    std::uint64_t startedAt = 0;
+    std::uint64_t checkAt = 0;
+    bool driverLostLogged = false;
+};
+
+// Protect a clone driver's wheel from protagonist takeover without leaving
+// permanent exclusive-driver state on any vehicle or touching unrelated cars.
+struct ExclusiveDriverGuard {
+    struct Entry {
+        Ref vehicle{};
+        Ref driver{};
+    };
+
+    bool supported = false;
+    std::vector<Entry> active;
+
+    explicit ExclusiveDriverGuard(bool available = false) : supported(available) {}
+
+    bool active_for(Ref vehicle, Ref driver) const {
+        return std::any_of(active.begin(), active.end(), [&](const Entry& e) {
+            return same(e.vehicle, vehicle) && same(e.driver, driver);
+        });
+    }
+
+    Ref driver_for(Ref vehicle) const {
+        if (!valid(vehicle)) return {};
+        const auto it = std::find_if(active.begin(), active.end(), [&](const Entry& e) {
+            return same(e.vehicle, vehicle);
+        });
+        return it != active.end() ? it->driver : Ref{};
+    }
+
+    bool claim_driver(Ref vehicle, Ref driver) {
+        if (!supported || !valid(vehicle) || !valid(driver)) return false;
+        const auto it = std::find_if(active.begin(), active.end(), [&](const Entry& e) {
+            return same(e.vehicle, vehicle);
+        });
+        if (it != active.end() && same(it->driver, driver)) return true;
+        if (!A::DOES_ENTITY_EXIST(vehicle) || !dispatched() ||
+            !A::DOES_ENTITY_EXIST(driver) || !dispatched()) {
+            if (it != active.end() && release_vehicle(it->vehicle)) active.erase(it);
+            return false;
+        }
+        A::SET_VEHICLE_EXCLUSIVE_DRIVER(vehicle, driver, 0);
+        if (dispatched()) {
+            if (it != active.end()) it->driver = driver;
+            else active.push_back({vehicle, driver});
+            log("story_probe: exclusive driver acquired");
+            return true;
+        }
+        // Retain the previous driver until a replacement or release succeeds.
+        log("story_probe: exclusive driver acquire failed");
+        return false;
+    }
+
+    void sync(const std::vector<Entry>& desired) {
+        if (!supported) {
+            active.clear();
+            return;
+        }
+        for (auto it = active.begin(); it != active.end();) {
+            const bool stillDesired = std::any_of(desired.begin(), desired.end(), [&](const Entry& d) {
+                return same(d.vehicle, it->vehicle);
+            });
+            if (stillDesired) {
+                ++it;
+                continue;
+            }
+            if (release_vehicle(it->vehicle)) it = active.erase(it);
+            else ++it;
+        }
+        for (const auto& d : desired) {
+            claim_driver(d.vehicle, d.driver);
+        }
+    }
+
+    void release_driver(Ref driver) {
+        if (!supported || !valid(driver)) return;
+        for (auto it = active.begin(); it != active.end();) {
+            if (!same(it->driver, driver)) {
+                ++it;
+                continue;
+            }
+            if (release_vehicle(it->vehicle)) it = active.erase(it);
+            else ++it;
+        }
+    }
+
+    bool release_for_vehicle(Ref vehicle) {
+        if (!supported || !valid(vehicle)) return true;
+        const auto it = std::find_if(active.begin(), active.end(), [&](const Entry& e) {
+            return same(e.vehicle, vehicle);
+        });
+        if (it == active.end()) return true;
+        if (release_vehicle(it->vehicle)) {
+            active.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    void release_all() { sync({}); }
+
+private:
+    static void log(const char* msg) {
+        if (const auto* a = shvi::api(); a && a->log) a->log(msg);
+    }
+
+    static bool release_vehicle(Ref vehicle) {
+        if (!valid(vehicle)) return true;
+        const bool exists = A::DOES_ENTITY_EXIST(vehicle);
+        if (!dispatched()) return false;
+        if (!exists) return true;
+        A::SET_VEHICLE_EXCLUSIVE_DRIVER(vehicle, Ref{}, 0);
+        const bool released = dispatched();
+        log(released ? "story_probe: exclusive driver released"
+                     : "story_probe: exclusive driver release failed");
+        return released;
+    }
+};
+
+// Keep the wheel reserved while P1 stays seated as a passenger even after
+// the clone driver steps out, so P1 never shoves the departing driver or
+// auto-shuffles into the vacant driver seat. Transfer to another clone
+// boarding the wheel; release once P1 exits or the held clone is no longer live.
+void retain_passenger_driver_guard(bool playerInVeh, Ref playerVehicle, Ref wheelOccupant, Ref player,
+                                   const std::vector<CloneSlot>& clones, std::uint64_t now,
+                                   const ExclusiveDriverGuard& guard,
+                                   std::vector<ExclusiveDriverGuard::Entry>& desired) {
+    if (!playerInVeh || !valid(playerVehicle) || same(wheelOccupant, player)) return;
+    const bool alreadyProtected = std::any_of(desired.begin(), desired.end(), [&](const ExclusiveDriverGuard::Entry& e) {
+        return same(e.vehicle, playerVehicle);
+    });
+    if (alreadyProtected) return;
+    for (const auto& clone : clones) {
+        if (!valid(clone.actor)) continue;
+        const bool boardingWheel =
+            (same(clone.targetVeh, playerVehicle) && clone.targetSeat == kDriverSeat && now < clone.targetVehUntilMs) ||
+            (same(clone.assignedVeh, playerVehicle) && clone.assignedSeat == kDriverSeat && now < clone.assignedVehUntilMs);
+        if (boardingWheel) {
+            desired.push_back({playerVehicle, clone.actor});
+            return;
+        }
+    }
+    const Ref holder = guard.driver_for(playerVehicle);
+    if (!valid(holder)) return;
+    const bool liveHolder = std::any_of(clones.begin(), clones.end(), [&](const CloneSlot& clone) {
+        return same(clone.actor, holder);
+    });
+    if (liveHolder) {
+        desired.push_back({playerVehicle, holder});
+    }
+}
+
+bool read_protagonist_accel(InputDevice dev, bool keyboardAvailable,
+                            const XInputState padStates[4], const bool padConnected[4],
+                            const WinMmPadInfo winmm[kMaxWinMmPads],
+                            bool ctrlDown, bool wDown) {
+    if (dev == InputDevice::Keyboard || (dev == InputDevice::None && keyboardAvailable)) {
+        return !ctrlDown && wDown;
+    }
+    if (dev == InputDevice::Pad0 || dev == InputDevice::Pad1 ||
+        dev == InputDevice::Pad2 || dev == InputDevice::Pad3) {
+        const int slot = dev == InputDevice::Pad0 ? 0 : static_cast<int>(dev) - 1;
+        if (!padConnected[slot]) return false;
+        const auto& gp = padStates[slot].Gamepad;
+        return gp.bLeftTrigger <= 60 && gp.bRightTrigger > kXInputTriggerThresh;
+    }
+    if (dev == InputDevice::Joy0 || dev == InputDevice::Joy1 ||
+        dev == InputDevice::Joy2 || dev == InputDevice::Joy3) {
+        const int j = static_cast<int>(dev) - static_cast<int>(InputDevice::Joy0);
+        if (!winmm[j].connected) return false;
+        const std::uint32_t b = winmm[j].state.dwButtons;
+        return (b & (1u << 6)) == 0 && (b & (1u << 7)) != 0;
+    }
+    return false;
+}
+
+bool should_shuffle_to_driver(bool inFrontPassenger, bool driverSeatOpen, bool accelDown,
+                              bool& prevAccel, std::uint64_t now, std::uint64_t cooldownUntil) {
+    const bool rising = accelDown && !prevAccel;
+    prevAccel = accelDown;
+    return inFrontPassenger && driverSeatOpen && rising && now >= cooldownUntil;
+}
 
 struct PassengerEntry {
     bool redirecting = false;
@@ -2960,11 +3228,7 @@ struct PassengerEntry {
     }
 
     bool take_request() const {
-        char signal[2]{};
-        if (GetEnvironmentVariableA("LARP_COOP_PASSENGER_REQUEST", signal, sizeof(signal)) != 1 || signal[0] != '1') {
-            return false;
-        }
-        return SetEnvironmentVariableA("LARP_COOP_PASSENGER_REQUEST", "0") != 0;
+        return take_host_request("LARP_COOP_PASSENGER_REQUEST");
     }
 
     Ref nearby_vehicle(Vec3 pos, std::uint64_t now, bool refresh) {
@@ -2992,20 +3256,6 @@ void restore_solo(Ref player, bool clearTasks, PlayerAimPose& pose, ProtagonistC
     reticles.clear();
     if (g_demoTarget) set_demo_target(0);
     camera.update_clone_session(true, false);
-}
-
-bool vehicle_button_down(InputDevice device, const XInputState pads[4],
-                         const WinMmPadInfo winmm[kMaxWinMmPads]) {
-    if (device == InputDevice::Pad0) return (pads[0].Gamepad.wButtons & kXInputY) != 0;
-    const int index = static_cast<int>(device);
-    if (device >= InputDevice::Pad1 && device <= InputDevice::Pad3) {
-        return (pads[index - 1].Gamepad.wButtons & kXInputY) != 0;
-    }
-    if (device >= InputDevice::Joy0 && device <= InputDevice::Joy3) {
-        const auto& pad = winmm[index - static_cast<int>(InputDevice::Joy0)];
-        return (pad.state.dwButtons & (1u << 3)) != 0;
-    }
-    return false;
 }
 
 bool refresh_walk_task(const CloneSlot& clone, float heading, float pace, std::uint64_t now) {
@@ -3066,7 +3316,7 @@ void update_hud_ready(const std::vector<CloneSlot>& clones,
 bool menu_can_draw(coop_menu::Menu& menu, bool hasOverlayStatus) {
     if (!hasOverlayStatus || shvi::invoke<std::int32_t>(shvi_engine_hash("VI_COOP_OVERLAY_READY"))) return true;
     menu.SetOpen(false);
-    g_menuOpen.store(false);
+    publish_menu_open(false);
     while (g_menuInput.Pop() != shvi::ui::Action::None) {}
     return false;
 }
@@ -3094,7 +3344,6 @@ void run(void*) {
     g_menuAvailable.store(menuAvailable);
     coop_menu::Menu menu;
     shvi::vi::EngineBackend menuRenderer;
-    const bool canSuppressMenuControls = has("UI_DISABLE_MENU_CONTROLS");
     const auto requestPedOwner = shvi_engine_hash("VI_COOP_REQUEST_PED_OWNER");
     const bool canWaitForPedOwner = api->native_exists(requestPedOwner);
     api->log(menuAvailable ? "story_probe: F8 opens the Co-op menu" :
@@ -3141,16 +3390,17 @@ void run(void*) {
     const bool hasGetSeat       = has("GET_PED_IN_VEHICLE_SEAT");
     const bool hasSeatFree      = has("IS_VEHICLE_SEAT_FREE");
     const bool hasMaxPass       = has("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS");
+    const bool hasGettingIn = has("IS_PED_GETTING_INTO_A_VEHICLE");
+    const bool hasWarpInto = has("TASK_WARP_PED_INTO_VEHICLE");
     const bool hasEntering      = has("GET_VEHICLE_PED_IS_ENTERING") && has("GET_SEAT_PED_IS_TRYING_TO_ENTER");
     const bool hasIsJacking     = has("IS_PED_JACKING");
     const bool hasBeingJacked   = has("IS_PED_BEING_JACKED");
     const bool hasGetJackTarget = has("GET_JACK_TARGET");
     const bool hasGetJacker     = has("GET_PEDS_JACKER");
+    const bool hasExclusiveDrv  = has("SET_VEHICLE_EXCLUSIVE_DRIVER");
+    const bool hasShuffleSeat   = has("TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT");
     const bool hasBoneIndex     = has("GET_ENTITY_BONE_INDEX_BY_NAME");
     const bool hasBonePos       = has("GET_WORLD_POSITION_OF_ENTITY_BONE");
-    const bool canLockDoors     = has("GET_VEHICLE_DOOR_LOCK_STATUS") && has("SET_VEHICLE_DOORS_LOCKED");
-    const bool canLockForPlayer = has("GET_VEHICLE_DOORS_LOCKED_FOR_PLAYER") &&
-        has("SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS");
     const bool canBoardAsPassenger = hasInVeh && hasGetSeat && hasClearTask && hasMaxPass &&
         has("SET_PED_INTO_VEHICLE");
     const auto cancel_vehicle_entry = [hasClearTaskImm](Ref actor) {
@@ -3359,7 +3609,13 @@ void run(void*) {
     bool prevInteract[static_cast<int>(InputDevice::Count)]{};
     CloneKeyboardEdges cloneKeys;
     PassengerEntry passengerEntry;
-    bool primaryEnterWasDown = false;
+    PassengerBoarding boarding;
+    PassengerWatch passengerWatch;
+    ExclusiveDriverGuard exclusiveDriver(hasExclusiveDrv);
+    if (!hasExclusiveDrv) api->log("story_probe: SET_VEHICLE_EXCLUSIVE_DRIVER unavailable");
+    bool prevProtPassengerAccel = false;
+    Ref p1ShuffleVeh{};
+    std::uint64_t p1ShuffleUntilMs = 0;
     const bool legacyDemo = g_demoEnabled && !menuAvailable;
     struct AppearanceRequest {
         std::size_t slot;
@@ -3387,21 +3643,6 @@ void run(void*) {
     std::array<KeyEdge, 4> menuKeys{{
         {shvi::ui::vk::Up}, {shvi::ui::vk::Down}, {shvi::ui::vk::Return}, {shvi::ui::vk::Back}
     }};
-    std::vector<ProtectedDriver> protectedDrivers;
-    const auto restore_vehicle_lock = [&](const ProtectedDriver& guard) {
-        if (!A::DOES_ENTITY_EXIST(guard.vehicle)) return;
-        if (canLockDoors && guard.doorLockStatus < 2 && A::GET_VEHICLE_DOOR_LOCK_STATUS(guard.vehicle) == 2) {
-            A::SET_VEHICLE_DOORS_LOCKED(guard.vehicle, guard.doorLockStatus);
-        }
-        if (canLockForPlayer && !guard.playerLock) {
-            A::SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS(guard.vehicle, false);
-        }
-    };
-    const auto release_protected_drivers = [&] {
-        for (const auto& guard : protectedDrivers) restore_vehicle_lock(guard);
-        protectedDrivers.clear();
-    };
-
     const auto is_already_tracked = [&](Ref ped) {
         const auto matches = [ped](const CloneSlot& c) { return same(c.actor, ped); };
         return detaching(ped) || std::any_of(clones.begin(), clones.end(), matches) ||
@@ -3447,13 +3688,17 @@ void run(void*) {
             playerPose.update(false);
             passengerEntry.redirect(false);
             passengerEntry.take_request();
+            passengerWatch = {};
+            exclusiveDriver.release_all();
+            prevProtPassengerAccel = false;
+            p1ShuffleVeh = {};
+            p1ShuffleUntilMs = 0;
             menu.SetOpen(false);
-            g_menuOpen.store(false);
+            publish_menu_open(false);
             appearanceRequest.reset();
             inputBridge.SetRoute(coop_input::Route::Legacy);
             if (g_demoTarget) set_demo_target(0);
-            release_protected_drivers();
-            primaryEnterWasDown = false;
+            boarding = {};
             if (coopCam.active) coopCam.disable();
             coopCam.pausedForVehicle = false;
             coopCam.nextAttemptMs = 0;
@@ -3467,6 +3712,7 @@ void run(void*) {
         move_dead_clones(clones, corpses, tNow, hasIsDead, hasPedDead);
         for (std::size_t i = previousBodies; i < corpses.size(); ++i) {
             damageRules.Release(corpses[i].actor);
+            exclusiveDriver.release_driver(corpses[i].actor);
             if (g_demoTarget == corpses[i].slotId + 1) set_demo_target(0);
             char msg[96];
             std::snprintf(msg, sizeof(msg), "%s died", coop_menu::slot_tag(corpses[i].slotId));
@@ -3476,7 +3722,8 @@ void run(void*) {
         if (previousBodies != corpses.size()) {
             if (clones.empty()) damageRules.ApplyProtagonist({}, 0, friendlyFireEnabled);
             if (hadLiveClones && clones.empty()) {
-                release_protected_drivers();
+                boarding = {};
+                exclusiveDriver.release_all();
                 pendingTeamWeaponSyncAtMs = 0;
                 restore_solo(player, hasClearTask, playerPose, protCombat, passengerEntry, coopCam, indicators, reticles);
             }
@@ -3592,16 +3839,13 @@ void run(void*) {
         };
         const auto detach = [&](const CloneSlot& c) {
             damageRules.Release(c.actor);
+            exclusiveDriver.release_driver(c.actor);
             if (same(protCombat.aimLock, c.actor)) protCombat.aimLock = {};
             for (auto& ally : clones) {
                 if (same(ally.lastAimLock, c.actor)) ally.lastAimLock = {};
             }
             if (appearanceRequest && same(appearanceRequest->recipient, c.actor)) appearanceRequest.reset();
-            for (auto it = protectedDrivers.begin(); it != protectedDrivers.end();) {
-                if (!same(it->driver, c.actor)) { ++it; continue; }
-                restore_vehicle_lock(*it);
-                it = protectedDrivers.erase(it);
-            }
+            if (same(boarding.driver, c.actor)) boarding = {};
             indicators = {};
             reticles.clear();
             loggedPlayers = -1;
@@ -3614,7 +3858,8 @@ void run(void*) {
             if (hadClones && clones.empty()) {
                 damageRules.ApplyProtagonist({}, 0, friendlyFireEnabled);
                 pendingTeamWeaponSyncAtMs = 0;
-                release_protected_drivers();
+                boarding = {};
+                exclusiveDriver.release_all();
                 restore_solo(player, hasClearTask, playerPose, protCombat, passengerEntry, coopCam, indicators, reticles);
             }
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
@@ -3728,7 +3973,7 @@ void run(void*) {
             }
         }
 
-        const GamepadMenuEvents padMenuEv = padMenu.poll(padStates, padConnected, winmmPads, tNow, menu.IsOnTestingPage());
+        const GamepadMenuEvents padMenuEv = padMenu.poll(padStates, padConnected, winmmPads, tNow, true);
         const bool toggleMenu = g_reqToggleMenu.exchange(false) || padMenuEv.toggleMenu;
         if (toggleMenu) appearanceRequest.reset();
         const bool wantsMenu = toggleMenu || menu.IsOpen();
@@ -4152,7 +4397,7 @@ void run(void*) {
                 menu.Handle(shvi::ui::Action::Open);
                 padMenu.reset_edges();
             }
-            g_menuOpen.store(menu.IsOpen());
+            publish_menu_open(menu.IsOpen());
             if (menu.IsOpen()) {
                 if (!g_keyboardRegistered) {
                     constexpr shvi::ui::Action actions[] = {shvi::ui::Action::Up, shvi::ui::Action::Down,
@@ -4164,22 +4409,21 @@ void run(void*) {
                     for (auto action = g_menuInput.Pop(); action != shvi::ui::Action::None && menu.IsOpen();
                          action = g_menuInput.Pop()) apply_menu_action(action);
                 }
-                // Controller navigation for Co-op menu (D-Pad / Left Stick, A/Cross = Select, B/Circle = Back)
+                // Controller navigation for Co-op menu (D-Pad, A/Cross = Select, B/Circle = Back)
                 if (menu.IsOpen() && !toggleMenu) {
                     if (padMenuEv.up) apply_menu_action(shvi::ui::Action::Up);
                     if (padMenuEv.down && menu.IsOpen()) apply_menu_action(shvi::ui::Action::Down);
                     if (padMenuEv.select && menu.IsOpen()) apply_menu_action(shvi::ui::Action::Select);
                     if (padMenuEv.back && menu.IsOpen()) apply_menu_action(shvi::ui::Action::Back);
                 }
-                g_menuOpen.store(menu.IsOpen());
+                publish_menu_open(menu.IsOpen());
                 if (menu.IsOpen()) {
-                    if (canSuppressMenuControls && !menu.IsOnTestingPage()) shvi::vi::DisableMenuControls();
                     shvi::ui::Submit(menuRenderer, menu.Layout());
                 }
             }
         }
-        const bool testingLiveControl = menu.IsOpen() && menu.IsOnTestingPage();
-        const bool menuBlocksGameplay = menu.IsOpen() && !testingLiveControl;
+        // Testing transfers P1 to another actor. Ordinary pages leave movement live.
+        const bool navigating = wantsMenu || menu.IsOpen();
 
         if (g_reqCycleDemo.exchange(false) && testingEnabled) {
             if (clones.empty() || !has_main_device()) {
@@ -4395,13 +4639,14 @@ void run(void*) {
             shvi::ui::Submit(menuRenderer, prompt);
         }
 
-        if (g_reqToggleCam.exchange(false)) {
-            api->log("story_probe: [Ctrl+6] camera toggle requested");
+        const bool hostCamera = take_host_request("LARP_COOP_CAMERA_REQUEST");
+        if (g_reqToggleCam.exchange(false) || hostCamera) {
+            api->log(hostCamera ? "story_probe: F6 camera toggle requested" : "story_probe: camera toggle requested");
             if (coopCam.selected) {
                 coopCam.set_selected(false);
                 update_hud_ready(clones, false, winmmPads);
             } else if (!coopCam.supported) {
-                api->log("story_probe: [Ctrl+6] gameplay viewport hook unavailable");
+                api->log("story_probe: gameplay viewport hook unavailable");
                 set_status("Dynamic camera unavailable for this game build");
             } else {
                 coopCam.set_selected(true);
@@ -4525,7 +4770,7 @@ void run(void*) {
         // Publish ownership after hotkeys and confirmed spawns, before either player reads gameplay input.
         const bool keyboardAvailable = !device_in_use(clones, InputDevice::Keyboard);
         if (hostRouting) {
-            const bool gameplayBlocked = menuBlocksGameplay || g_demoTarget;
+            const bool gameplayBlocked = g_demoTarget != 0;
             if (!keyboardAvailable) {
                 autoProtUsesKeyboard = false;
             } else if (!gameplayBlocked && !appearanceRequest && coop_input::GameHasFocus()) {
@@ -4575,7 +4820,12 @@ void run(void*) {
         }
 
         if (clones.empty()) {
-            release_protected_drivers();
+            passengerWatch = {};
+            boarding = {};
+            exclusiveDriver.release_all();
+            prevProtPassengerAccel = false;
+            p1ShuffleVeh = {};
+            p1ShuffleUntilMs = 0;
             passengerEntry.redirect(false);
             passengerEntry.take_request();
             if (!coopCam.selected) {
@@ -4604,143 +4854,212 @@ void run(void*) {
         auto playerApproach = get_vehicle_approach(player, hasEntering && !playerInVeh);
         const bool protectDriver = canBoardAsPassenger && hasGetVehUsing && finite(ppos);
         Ref nearbyCloneCar{};
-        Ref interruptedCloneCar{};
         float closestCloneCar = kPassengerEntryRadius * kPassengerEntryRadius;
+        std::vector<ExclusiveDriverGuard::Entry> protectedDrivers;
         if (protectDriver) {
             for (std::size_t i = 0; i < clones.size(); ++i) {
-                const auto& clone = clones[i];
+                auto& clone = clones[i];
                 if (!cloneInVehList[i] || tNow < clone.leavePendingUntilMs) continue;
                 const Ref vehicle = A::GET_VEHICLE_PED_IS_USING(clone.actor, false);
                 if (!valid(vehicle) || !A::DOES_ENTITY_EXIST(vehicle) ||
                     !same(A::GET_PED_IN_VEHICLE_SEAT(vehicle, kDriverSeat), clone.actor)) continue;
+                clone.recentDriverVeh = vehicle;
+                clone.recentDriverUntilMs = tNow + 1200;
+                const bool p1Riding = playerInVeh && same(playerVehicle, vehicle);
+                const bool p1Boarding = boarding.pending() && same(boarding.reserved.vehicle, vehicle);
+                bool p1Nearby = false;
                 const Vec3 position = A::GET_ENTITY_COORDS(vehicle, true);
-                if (!finite(position)) continue;
-                const float distance = dist_sq(ppos, position);
-                if (distance < closestCloneCar) {
-                    nearbyCloneCar = vehicle;
-                    closestCloneCar = distance;
+                if (finite(position)) {
+                    const float distance = dist_sq(ppos, position);
+                    if (distance <= kPassengerEntryRadius * kPassengerEntryRadius) {
+                        p1Nearby = true;
+                        if (distance < closestCloneCar) {
+                            nearbyCloneCar = vehicle;
+                            closestCloneCar = distance;
+                        }
+                    }
                 }
-                if ((hasGetJacker && same(A::GET_PEDS_JACKER(clone.actor), player)) ||
-                    (hasBeingJacked && A::IS_PED_BEING_JACKED(clone.actor))) {
-                    interruptedCloneCar = vehicle;
-                }
-                constexpr float guardRadius = kPassengerEntryRadius + 4.0f;
-                if (playerInVeh || distance > guardRadius * guardRadius) continue;
-                auto guard = std::find_if(protectedDrivers.begin(), protectedDrivers.end(),
-                    [&](const ProtectedDriver& old) { return same(old.vehicle, vehicle); });
-                if (guard == protectedDrivers.end()) {
-                    protectedDrivers.push_back({vehicle, clone.actor,
-                        canLockDoors ? A::GET_VEHICLE_DOOR_LOCK_STATUS(vehicle) : 0,
-                        canLockForPlayer && A::GET_VEHICLE_DOORS_LOCKED_FOR_PLAYER(vehicle, player), tNow});
-                    guard = std::prev(protectedDrivers.end());
-                }
-                guard->driver = clone.actor;
-                guard->lastAtWheelMs = tNow;
-                if (canLockDoors && A::GET_VEHICLE_DOOR_LOCK_STATUS(vehicle) < 2) {
-                    A::SET_VEHICLE_DOORS_LOCKED(vehicle, 2);
-                }
-                if (canLockForPlayer && !A::GET_VEHICLE_DOORS_LOCKED_FOR_PLAYER(vehicle, player)) {
-                    A::SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS(vehicle, true);
+                if (p1Riding || (!g_demoTarget && (p1Boarding || p1Nearby))) {
+                    protectedDrivers.push_back({vehicle, clone.actor});
                 }
             }
         }
+        if (canBoardAsPassenger && hasGetVehUsing && playerInVeh && valid(playerVehicle) &&
+            A::DOES_ENTITY_EXIST(playerVehicle)) {
+            const Ref wheelOccupant = A::GET_PED_IN_VEHICLE_SEAT(playerVehicle, kDriverSeat);
+            const bool p1InFrontPassenger = same(A::GET_PED_IN_VEHICLE_SEAT(playerVehicle, kFrontPassengerSeat), player);
+            if (tNow < p1ShuffleUntilMs && same(playerVehicle, p1ShuffleVeh) && !same(wheelOccupant, player)) {
+                playerApproach = {playerVehicle, kDriverSeat};
+            }
+            const bool driverSeatOpen = p1InFrontPassenger &&
+                seat_free(playerVehicle, kDriverSeat, hasSeatFree) &&
+                !seat_reserved(playerVehicle, kDriverSeat, {}, clones, player, tNow);
+            const InputDevice protDev = protagonist_gameplay_device(primaryPad, keyboardAvailable, autoProtUsesKeyboard);
+            const bool p1AccelDown = !navigating && !g_demoTarget && !appearanceRequest &&
+                coop_input::GameHasFocus() &&
+                read_protagonist_accel(protDev, keyboardAvailable, padStates, padConnected, winmmPads,
+                                       key_down(kVkCtrl), key_down(kVkW));
+            if (should_shuffle_to_driver(p1InFrontPassenger, driverSeatOpen, p1AccelDown,
+                                         prevProtPassengerAccel, tNow, p1ShuffleUntilMs)) {
+                if (exclusiveDriver.release_for_vehicle(playerVehicle)) {
+                    if (protCombat.wasAiming && hasClearTask) {
+                        A::CLEAR_PED_TASKS(player, false, false);
+                        protCombat.wasAiming = false;
+                    }
+                    if (hasShuffleSeat) {
+                        A::TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT(player, playerVehicle, kDriverSeat);
+                    }
+                    p1ShuffleVeh = playerVehicle;
+                    p1ShuffleUntilMs = tNow + 1400;
+                    playerApproach = {playerVehicle, kDriverSeat};
+                    passengerWatch = {};
+                    api->log("story_probe: P1 voluntary shuffle to driver seat");
+                }
+            }
+            retain_passenger_driver_guard(playerInVeh, playerVehicle, wheelOccupant, player,
+                                          clones, tNow, exclusiveDriver, protectedDrivers);
+        } else {
+            prevProtPassengerAccel = false;
+            p1ShuffleVeh = {};
+            p1ShuffleUntilMs = 0;
+        }
 
-        for (auto guard = protectedDrivers.begin(); guard != protectedDrivers.end();) {
-            const auto driver = std::find_if(clones.begin(), clones.end(), [&](const CloneSlot& clone) {
-                return same(clone.actor, guard->driver);
-            });
-            const bool guardRecent = protectDriver && driver != clones.end() &&
-                tNow >= driver->leavePendingUntilMs && tNow - guard->lastAtWheelMs < 1200 &&
-                A::DOES_ENTITY_EXIST(guard->vehicle);
-            if (guardRecent && !playerInVeh && hasGetJacker &&
-                same(A::GET_PEDS_JACKER(driver->actor), player)) {
-                interruptedCloneCar = guard->vehicle;
+        if (passengerWatch.checkAt) {
+            auto& watch = passengerWatch;
+            const bool exists = A::DOES_ENTITY_EXIST(watch.car);
+            const bool wheel = exists && same(A::GET_PED_IN_VEHICLE_SEAT(watch.car, kDriverSeat), watch.driver);
+            if (!wheel && !watch.driverLostLogged) {
+                watch.driverLostLogged = true;
+                const bool riding = exists && same(A::GET_PED_IN_VEHICLE_SEAT(watch.car, watch.seat), player);
+                const bool p1Wheel = exists && same(A::GET_PED_IN_VEHICLE_SEAT(watch.car, kDriverSeat), player);
+                const bool wheelOcc = exists && seat_occupied(watch.car, kDriverSeat);
+                const bool drvExists = A::DOES_ENTITY_EXIST(watch.driver);
+                const bool drvInVeh = hasInVeh && drvExists && A::IS_PED_IN_ANY_VEHICLE(watch.driver, false, false, false);
+                const bool drvJacked = hasBeingJacked && drvExists && A::IS_PED_BEING_JACKED(watch.driver);
+                const bool p1Jacking = hasIsJacking && A::IS_PED_JACKING(player);
+                const bool excl = exclusiveDriver.active_for(watch.car, watch.driver);
+                char line[200];
+                std::snprintf(line, sizeof(line),
+                              "story_probe: P1 passenger driver lost ms=%llu seated=%d p1Wheel=%d wheelOcc=%d driverInVeh=%d driverJacked=%d p1Jacking=%d exclusive=%d",
+                              static_cast<unsigned long long>(tNow - watch.startedAt),
+                              int(riding), int(p1Wheel), int(wheelOcc), int(drvInVeh), int(drvJacked), int(p1Jacking), int(excl));
+                api->log(line);
             }
-            if (guardRecent && !guard->returnDriverUntilMs && same(guard->vehicle, playerVehicle) &&
-                same(A::GET_PED_IN_VEHICLE_SEAT(guard->vehicle, kDriverSeat), player)) {
-                const auto seat = free_passenger_seat(guard->vehicle, hasSeatFree, {}, clones, player, tNow);
-                if (seat) {
-                    A::SET_PED_INTO_VEHICLE(player, guard->vehicle, *seat);
-                    guard->returnDriverUntilMs = tNow + 3000;
-                } else if (hasLeaveVeh) {
-                    restore_vehicle_lock(*guard);
-                    A::TASK_LEAVE_VEHICLE(player, guard->vehicle, 0, Ref{}, 0, 0);
-                    guard->returnDriverUntilMs = tNow + 3000;
-                    set_status("No free passenger seats");
+            if (tNow >= watch.checkAt) {
+                const bool riding = exists && same(A::GET_PED_IN_VEHICLE_SEAT(watch.car, watch.seat), player);
+                const bool p1Wheel = exists && same(A::GET_PED_IN_VEHICLE_SEAT(watch.car, kDriverSeat), player);
+                const bool drvInVeh = hasInVeh && A::DOES_ENTITY_EXIST(watch.driver) &&
+                    A::IS_PED_IN_ANY_VEHICLE(watch.driver, false, false, false);
+                const bool excl = exclusiveDriver.active_for(watch.car, watch.driver);
+                char line[160];
+                std::snprintf(line, sizeof(line),
+                              "story_probe: P1 passenger check seated=%d originalDriver=%d p1Wheel=%d driverInVeh=%d exclusive=%d",
+                              int(riding), int(wheel), int(p1Wheel), int(drvInVeh), int(excl));
+                api->log(line);
+                passengerWatch = {};
+            }
+        }
+        exclusiveDriver.sync(protectedDrivers);
+        const bool requested = passengerEntry.take_request();
+        const bool wasPending = boarding.pending();
+        if (wasPending) {
+            const auto car = boarding.reserved.vehicle;
+            const bool exists = A::DOES_ENTITY_EXIST(car);
+            const bool atWheel = exists && same(A::GET_PED_IN_VEHICLE_SEAT(car, kDriverSeat), boarding.driver);
+            const bool seated = exists && same(A::GET_PED_IN_VEHICLE_SEAT(car, boarding.reserved.seat), player);
+            const bool jacking = atWheel && ((hasGetJacker && same(A::GET_PEDS_JACKER(boarding.driver), player)) ||
+                (hasIsJacking && A::IS_PED_JACKING(player)));
+            const auto seat = boarding.reserved.seat;
+            const auto driver = boarding.driver;
+            const bool entering = valid(playerApproach.vehicle) || (hasGettingIn && A::IS_PED_GETTING_INTO_A_VEHICLE(player));
+            const bool fallback = boarding.fallbackUsed;
+            const bool observed = boarding.observedEntry;
+            const auto elapsed = tNow - boarding.started;
+            const auto result = boarding.observe(tNow, playerVehicle, seated, atWheel, jacking, entering || playerInVeh);
+            if (result != PassengerBoarding::Result::Waiting) {
+                char line[160];
+                std::snprintf(line, sizeof(line), "story_probe: P1 boarding ms=%llu approaching=%d seat=%d wheel=%d jacking=%d fallback=%d",
+                    static_cast<unsigned long long>(elapsed), int(observed || entering), seat, int(atWheel), int(jacking), int(fallback));
+                api->log(line);
+            }
+            switch (result) {
+            case PassengerBoarding::Result::FallbackSeat: {
+                // One attempt only, for a still-present teammate and a vacant,
+                // unreserved passenger seat. Never override another entry task.
+                const auto ally = std::find_if(clones.begin(), clones.end(), [&](const CloneSlot& c) {
+                    return same(c.actor, driver) && tNow >= c.leavePendingUntilMs;
+                });
+                const auto pos = A::GET_ENTITY_COORDS(car, true);
+                if (!dispatched() || !finite(ppos) || !finite(pos) || ally == clones.end() ||
+                    dist_sq(pos, ppos) > kPassengerEntryRadius * kPassengerEntryRadius ||
+                    g_demoTarget || !hasWarpInto || !seat_free(car, seat, hasSeatFree) || !dispatched() ||
+                    seat_reserved(car, seat, {}, clones, player, tNow)) {
+                    api->log("story_probe: P1 passenger fallback skipped, no eligible seat or driver");
+                    boarding = {};
+                    break;
                 }
-            }
-            if (protectDriver && driver != clones.end() && tNow < guard->returnDriverUntilMs &&
-                A::DOES_ENTITY_EXIST(guard->vehicle)) {
-                if (!seat_free(guard->vehicle, kDriverSeat, hasSeatFree)) {
-                    ++guard;
-                    continue;
+                cancel_vehicle_entry(player);
+                A::TASK_WARP_PED_INTO_VEHICLE(player, car, seat);
+                if (dispatched()) {
+                    playerApproach = boarding.reserved;
+                    api->log("story_probe: P1 passenger fallback dispatched once");
+                } else {
+                    boarding = {};
+                    api->log("story_probe: P1 passenger fallback dispatch failed");
                 }
-                cancel_vehicle_entry(driver->actor);
-                A::SET_PED_INTO_VEHICLE(driver->actor, guard->vehicle, kDriverSeat);
-                api->log("story_probe: restored clone driver after interrupted entry");
+                break;
             }
-            if (protectDriver && guard->lastAtWheelMs == tNow) {
-                ++guard;
-            } else if (guardRecent && !playerInVeh &&
-                       (same(guard->vehicle, playerApproach.vehicle) || same(guard->vehicle, interruptedCloneCar) ||
-                        dist_sq(ppos, A::GET_ENTITY_COORDS(guard->vehicle, true)) <
-                            kPassengerEntryRadius * kPassengerEntryRadius)) {
-                ++guard;
-            } else {
-                restore_vehicle_lock(*guard);
-                guard = protectedDrivers.erase(guard);
+            case PassengerBoarding::Result::Waiting:
+                playerApproach = boarding.reserved;
+                break;
+            case PassengerBoarding::Result::Cancel:
+                if (!playerInVeh && (jacking || same(playerApproach.vehicle, car))) {
+                    cancel_vehicle_entry(player);
+                    playerApproach = {};
+                }
+                api->log("story_probe: P1 passenger task cancelled without retry");
+                break;
+            case PassengerBoarding::Result::Seated:
+                passengerWatch = {car, driver, seat, tNow, tNow + 2500, false};
+                api->log(atWheel ? "story_probe: P1 passenger seated with original driver"
+                                 : "story_probe: P1 seated but driver changed");
+                break;
+            default:
+                api->log("story_probe: P1 passenger task ended");
+                break;
             }
         }
 
-        const bool enterRequested = passengerEntry.take_request();
-        const bool primaryEnterDown = vehicle_button_down(primaryPad, padStates, winmmPads);
-        const bool primaryPressed = primaryEnterDown && !primaryEnterWasDown;
-        const bool requestFromPrimary = enterRequested &&
-            (primaryPad == InputDevice::None || primaryPad == InputDevice::Keyboard ||
-             primaryEnterDown || primaryEnterWasDown);
-        primaryEnterWasDown = primaryEnterDown;
-        if (!clones.empty() && !g_demoTarget && canBoardAsPassenger && !playerInVeh && finite(ppos) &&
+        if (!clones.empty() && !g_demoTarget && canBoardAsPassenger && hasEnterVeh &&
+            !playerInVeh && finite(ppos) &&
             (!hasGameplayView || coopCam.renderConfirmed || A::IS_GAMEPLAY_CAM_RENDERING())) {
             const Ref nearest = valid(nearbyCloneCar) ? nearbyCloneCar :
-                passengerEntry.nearby_vehicle(ppos, tNow, requestFromPrimary);
+                passengerEntry.nearby_vehicle(ppos, tNow, requested);
             const bool occupiedNearby = valid(nearest) && A::DOES_ENTITY_EXIST(nearest) &&
                 (seat_occupied(nearest, kDriverSeat) ||
                  seat_reserved(nearest, kDriverSeat, {}, clones, player, tNow));
-            passengerEntry.redirect(occupiedNearby);
-
-            Ref target = interruptedCloneCar;
-            if (valid(playerApproach.vehicle) &&
-                (seat_occupied(playerApproach.vehicle, playerApproach.seat, player) ||
-                 seat_reserved(playerApproach.vehicle, playerApproach.seat, {}, clones, player, tNow))) {
-                target = playerApproach.vehicle;
-            }
-            if (hasIsJacking && A::IS_PED_JACKING(player)) {
-                const Ref victim = hasGetJackTarget ? A::GET_JACK_TARGET(player) : Ref{};
-                const Ref victimCar = valid(victim) && hasGetVehUsing
-                    ? A::GET_VEHICLE_PED_IS_USING(victim, false) : Ref{};
-                if (valid(victimCar)) target = victimCar;
-                else if (!valid(target)) target = valid(playerApproach.vehicle) ? playerApproach.vehicle : nearest;
-            }
-            if (!valid(target) && occupiedNearby &&
-                (requestFromPrimary || (primaryPressed && valid(nearbyCloneCar)))) target = nearest;
-
-            if (valid(target) && A::DOES_ENTITY_EXIST(target)) {
-                cancel_vehicle_entry(player);
-                playerApproach = {};
-                const auto seat = free_passenger_seat(target, hasSeatFree, {}, clones, player, tNow);
-                if (seat) {
-                    A::SET_PED_INTO_VEHICLE(player, target, *seat);
-                    api->log("story_probe: protagonist assigned a free passenger seat");
-                } else {
+            passengerEntry.redirect(occupiedNearby || boarding.pending());
+            if (requested && !wasPending && occupiedNearby) {
+                const auto seat = free_passenger_seat(nearest, hasSeatFree, {}, clones, player, tNow);
+                const Ref wheel = A::GET_PED_IN_VEHICLE_SEAT(nearest, kDriverSeat);
+                if (!seat) {
                     set_status("No free passenger seats");
-                }
-                if (same(target, interruptedCloneCar) && seat_free(target, kDriverSeat, hasSeatFree)) {
-                    const auto guard = std::find_if(protectedDrivers.begin(), protectedDrivers.end(),
-                        [&](const ProtectedDriver& old) { return same(old.vehicle, target); });
-                    if (guard != protectedDrivers.end() && is_already_tracked(guard->driver) &&
-                        A::DOES_ENTITY_EXIST(guard->driver)) {
-                        cancel_vehicle_entry(guard->driver);
-                        A::SET_PED_INTO_VEHICLE(guard->driver, target, kDriverSeat);
+                } else if (boarding.begin(requested, nearest, *seat, wheel, tNow)) {
+                    // End a previous aim task before entry, never during it.
+                    if (protCombat.wasAiming) {
+                        A::CLEAR_PED_TASKS(player, false, false);
+                        protCombat.wasAiming = false;
+                    }
+                    passengerWatch = {};
+                    A::TASK_ENTER_VEHICLE(player, nearest, kVehicleEntryTimeoutMs, *seat, 2.0f, 1);
+                    if (dispatched()) {
+                        playerApproach = boarding.reserved;
+                        char line[96];
+                        std::snprintf(line, sizeof(line), "story_probe: P1 passenger task requested seat=%d", *seat);
+                        api->log(line);
+                    } else {
+                        boarding = {};
+                        api->log("story_probe: P1 passenger task dispatch failed");
                     }
                 }
             }
@@ -4884,7 +5203,7 @@ void run(void*) {
             return team_aim(target, player, clones, friendlyFireEnabled)
                 ? teamFrame.resolve(target) : npc_aim_point(target, hasHumanPed);
         };
-        const bool canAim = !menuBlocksGameplay && !g_demoTarget && !appearanceRequest &&
+        const bool canAim = !boarding.pending() && !navigating && !g_demoTarget && !appearanceRequest &&
                                          protOnFoot && !protDeadNow && finite(ppos) &&
                                          supports_player_aim(protCurWpn, hasGunCheck, hasBinocularCheck);
         bool wantPlayerPose = false;
@@ -5114,9 +5433,10 @@ void run(void*) {
             const InputDevice device = legacyDemo
                 ? demo_device(c.slotId, g_demoTarget, primaryPad, clones)
                 : clone_gameplay_device(c, g_demoTarget, primaryPad);
-            CloneInput in = menuBlocksGameplay || device == InputDevice::None ? CloneInput{} :
+            CloneInput in = device == InputDevice::None ? CloneInput{} :
                 read_device_input(device, padStates, padConnected, winmmPads, prevJump, prevVehToggle,
                                   prevWeaponCycle, prevInteract, keyboardInput);
+            if (navigating && device != InputDevice::Keyboard) reserve_menu_buttons(in);
             if (appearanceRequest && device == InputDevice::Keyboard) {
                 in.aim = false;
                 in.fire = false;
@@ -5187,7 +5507,8 @@ void run(void*) {
             if (!inVeh && valid(c.targetVeh)) {
                 const Ref vehicle = c.targetVeh;
                 const bool exists = A::DOES_ENTITY_EXIST(vehicle);
-                const bool conflict = exists && (seat_occupied(vehicle, c.targetSeat, c.actor) ||
+                const bool conflict = exists && (seat_reserved(vehicle, c.targetSeat, playerApproach, clones, c.actor, tNow) ||
+                    seat_occupied(vehicle, c.targetSeat, c.actor) ||
                     (hasIsJacking && A::IS_PED_JACKING(c.actor)));
                 const bool cancel = in.vehTogglePressed || in.jumpPressed || in.aim;
                 if (exists && !conflict && !cancel && tNow < c.targetVehUntilMs) continue;
@@ -5199,6 +5520,10 @@ void run(void*) {
                     if (seat && finite(cpos) &&
                         dist_sq(cpos, A::GET_ENTITY_COORDS(vehicle, true)) <= kPassengerEntryRadius * kPassengerEntryRadius) {
                         A::SET_PED_INTO_VEHICLE(c.actor, vehicle, *seat);
+                        c.assignedVeh = vehicle;
+                        c.assignedSeat = *seat;
+                        c.assignedVehUntilMs = tNow + 1800;
+                        api->log("story_probe: redirected contested boarding to passenger seat");
                     }
                     continue;
                 }
@@ -5252,11 +5577,38 @@ void run(void*) {
                 if (inVeh && hasGetVehUsing && hasLeaveVeh) {
                     const Ref vehicle = A::GET_VEHICLE_PED_IS_USING(c.actor, false);
                     if (valid(vehicle) && A::DOES_ENTITY_EXIST(vehicle)) {
+                        if (canBoardAsPassenger && unseated_rider(vehicle, c.actor, player, clones)) {
+                            const auto seat = free_passenger_seat(vehicle, hasSeatFree, playerApproach, clones, c.actor, tNow);
+                            if (seat) {
+                                cancel_vehicle_entry(c.actor);
+                                A::SET_PED_INTO_VEHICLE(c.actor, vehicle, *seat);
+                                c.assignedVeh = vehicle;
+                                c.assignedSeat = *seat;
+                                c.assignedVehUntilMs = tNow + 1800;
+                                api->log("story_probe: moved unseated rider to free passenger seat");
+                                continue;
+                            }
+                        }
                         A::TASK_LEAVE_VEHICLE(c.actor, vehicle, 0, Ref{}, 0, 0);
+                        const bool keepForPassenger = playerInVeh && same(playerVehicle, vehicle) &&
+                            !same(A::GET_PED_IN_VEHICLE_SEAT(vehicle, kDriverSeat), player);
+                        if (keepForPassenger) {
+                            if (exclusiveDriver.active_for(vehicle, c.actor)) {
+                                api->log("story_probe: exclusive driver retained for passenger");
+                            }
+                        } else {
+                            exclusiveDriver.release_driver(c.actor);
+                        }
+                        if (same(c.actor, boarding.driver)) boarding = {};
+                        clear_clone_veh_target(c);
                         c.leavePendingUntilMs = tNow + 2000;
+                        c.recentDriverVeh = {};
+                        c.recentDriverUntilMs = 0;
                         c.assignedVeh = {};
                         c.assignedSeat = -2;
                         c.assignedVehUntilMs = 0;
+                        c.prevPassengerAccel = false;
+                        c.shuffleUntilMs = 0;
                         continue;
                     }
                 } else if (!inVeh && canBoardAsPassenger && finite(cpos)) {
@@ -5284,10 +5636,21 @@ void run(void*) {
                             set_status("No free passenger seats");
                             continue;
                         }
-                        A::CLEAR_PED_TASKS(c.actor, true, true);
+                        char entryLog[112];
+                        std::snprintf(entryLog, sizeof(entryLog), "story_probe: %s boarding seat=%d allyDriver=%d",
+                                      coop_menu::slot_tag(c.slotId), *seat, int(allyHasWheel));
+                        api->log(entryLog);
+                        cancel_vehicle_entry(c.actor);
+                        c.leavePendingUntilMs = 0;
                         c.wasMoving = false;
                         c.wasAiming = false;
                         c.lastTaskHdgRad = -10.0f;
+                        if (*seat == kDriverSeat) {
+                            const Ref prevExclusive = exclusiveDriver.driver_for(vehicle);
+                            if (valid(prevExclusive) && !same(prevExclusive, c.actor)) {
+                                exclusiveDriver.claim_driver(vehicle, c.actor);
+                            }
+                        }
                         // For passengers or disguised NPC clones, seat directly so ambient/jacking AI can never
                         // yank an ally out of the car or loop entering/exiting.
                         if (*seat != kDriverSeat || c.usesNpcAppearance || !hasEnterVeh) {
@@ -5315,6 +5678,11 @@ void run(void*) {
                     const bool cloneIsDriver = valid(veh) && hasGetSeat &&
                         same(A::GET_PED_IN_VEHICLE_SEAT(veh, kDriverSeat), c.actor);
                     if (cloneIsDriver) {
+                        c.prevPassengerAccel = false;
+                        c.shuffleUntilMs = 0;
+                        if (same(c.targetVeh, veh) && c.targetSeat == kDriverSeat) {
+                            clear_clone_veh_target(c);
+                        }
                         // Proportional analog steering via SET_VEHICLE_STEER_BIAS (Friendzone style)
                         if (hasSteerBias) {
                             A::SET_VEHICLE_STEER_BIAS(veh, std::fabs(in.steer) > 0.15f ? -in.steer : 0.0f);
@@ -5353,19 +5721,55 @@ void run(void*) {
                             action = 5;
                         }
 
-                        const bool keepNpcIdle = (action == 0 && c.usesNpcAppearance && (tNow - c.lastVehActionMs >= 220));
+                        // Keep the stationary driver tasked while P1 boards or rides.
+                        // Do not change the driving cadence for unrelated vehicles.
+                        const bool holdIdle = c.usesNpcAppearance || same(playerVehicle, veh) ||
+                            (boarding.pending() && same(boarding.driver, c.actor) && same(boarding.reserved.vehicle, veh));
+                        const bool keepDriverIdle = refresh_driver_idle(holdIdle, action, c.lastVehActionMs, tNow);
                         if (hasVehTempAction &&
-                            (action != c.lastDriveAction || keepNpcIdle || (action != 0 && (tNow - c.lastVehActionMs >= 150)))) {
+                            (action != c.lastDriveAction || keepDriverIdle || (action != 0 && (tNow - c.lastVehActionMs >= 150)))) {
                             if (action != 0) {
                                 A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, action, 250);
                             } else {
                                 // Hold idle cleanly so city traffic AI never drives a disguised NPC clone away
-                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, 1, c.usesNpcAppearance ? 280 : 100);
+                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, 1, holdIdle ? 280 : 100);
                             }
                             c.lastDriveAction = action;
                             c.lastVehActionMs = tNow;
                         }
                     } else {
+                        const bool inFrontPassenger = valid(veh) && hasGetSeat &&
+                            same(A::GET_PED_IN_VEHICLE_SEAT(veh, kFrontPassengerSeat), c.actor);
+                        const bool driverSeatOpen = inFrontPassenger &&
+                            seat_free(veh, kDriverSeat, hasSeatFree) &&
+                            !seat_reserved(veh, kDriverSeat, playerApproach, clones, c.actor, tNow);
+                        const bool cloneAccelDown = in.accel && !in.aim;
+                        if (should_shuffle_to_driver(inFrontPassenger, driverSeatOpen, cloneAccelDown,
+                                                     c.prevPassengerAccel, tNow, c.shuffleUntilMs)) {
+                            if ((playerInVeh && same(playerVehicle, veh)) || valid(exclusiveDriver.driver_for(veh))) {
+                                exclusiveDriver.claim_driver(veh, c.actor);
+                            }
+                            c.wasAiming = false;
+                            c.lastAimLock = {};
+                            c.targetVeh = veh;
+                            c.targetSeat = kDriverSeat;
+                            c.targetVehUntilMs = tNow + 2200;
+                            c.shuffleUntilMs = tNow + 1400;
+                            if (hasShuffleSeat) {
+                                A::TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT(c.actor, veh, kDriverSeat);
+                            } else {
+                                A::SET_PED_INTO_VEHICLE(c.actor, veh, kDriverSeat);
+                            }
+                            char shuffleLog[96];
+                            std::snprintf(shuffleLog, sizeof(shuffleLog),
+                                          "story_probe: %s voluntary shuffle to driver seat",
+                                          coop_menu::slot_tag(c.slotId));
+                            api->log(shuffleLog);
+                            continue;
+                        }
+                        if (tNow < c.shuffleUntilMs) {
+                            continue;
+                        }
                         // Passenger drive-by: cycle weapon, aim and shoot from the window
                         if (in.weaponCyclePressed) {
                             cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
@@ -5412,6 +5816,8 @@ void run(void*) {
                 }
                 continue;
             }
+            c.prevPassengerAccel = false;
+            c.shuffleUntilMs = 0;
 
             if (in.weaponCyclePressed) {
                 cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,

@@ -21,7 +21,19 @@
  }
  
  pub(crate) fn set_native_actions_enabled(on: bool) -> Result<PathBuf, String> {
-@@ -2916,7 +2917,7 @@
+@@ -2906,6 +2907,11 @@
+                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
+                     }
++                    // COOP owns F6. Shift+F6 keeps the host cursor shortcut.
++                    0x75 if super::coop_enabled() && unsafe { GetAsyncKeyState(0x10) } >= 0 => {
++                        // SAFETY: Windows supports process environment changes across threads.
++                        unsafe { std::env::set_var("LARP_COOP_CAMERA_REQUEST", "1") };
++                    }
+                     0x75 /* VK_F6 */ => {
+                         let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+                         if unlocked {
+@@ -2916,7 +2922,7 @@
                          }
                          tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                      }
@@ -165,7 +177,77 @@
  mod haptics;
  pub(crate) mod menumouse;
  pub mod mnk;
-@@ -1642,13 +1767,14 @@
+@@ -1561,9 +1686,60 @@
+     history: VecDeque<Ref>,
+ }
+-
++
++// Only filter P1 after routing and keyboard mapping. The plugin still receives
++// each physical pad unchanged for menu navigation and independent clone input.
++#[derive(Default)]
++struct BoardingButton {
++    held: bool,
++    consumed: bool,
++}
++
++fn coop_gameplay(pad: &mut PadState, button: &mut BoardingButton, redirect: bool, menu: bool) -> bool {
++    let down = pad.buttons & Y != 0;
++    let pressed = down && !button.held;
++    button.held = down;
++    // P1 can already be seated on the next poll. Do not forward the tail
++    // of that same press as a second native vehicle action.
++    button.consumed = down && (button.consumed || redirect);
++    if button.consumed {
++        pad.buttons &= !Y;
++    }
++    if menu {
++        pad.buttons &= !(A | B | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER);
++    }
++    redirect && pressed
++}
++
++#[test]
++fn coop_board_once_and_keep_movement_live() {
++    let mut held = BoardingButton::default();
++    for (redirect, down, expected) in [(false,true,false), (true,true,false), (true,false,false),
++                                       (true,true,true), (true,true,false), (false,false,false)] {
++        let mut p = PadState { left_y: 0.8, buttons: A | UP | if down { Y } else { 0 }, ..Default::default() };
++        assert_eq!(coop_gameplay(&mut p, &mut held, redirect, true), expected);
++        assert_eq!(p.buttons, if down && !redirect { Y } else { 0 });
++        assert_eq!(p.left_y, 0.8);
++    }
++}
++
++#[test]
++fn coop_passenger_press_stays_consumed_until_release() {
++    let mut button = BoardingButton::default();
++    for (redirect, down, request, native) in [
++        (true, true, true, false), (false, true, false, false),
++        (false, true, false, false), (false, false, false, false),
++        (false, true, false, true),
++    ] {
++        let mut p = PadState { buttons: X | if down { Y } else { 0 }, ..Default::default() };
++        assert_eq!(coop_gameplay(&mut p, &mut button, redirect, false), request);
++        assert_eq!(p.buttons, X | if native { Y } else { 0 });
++    }
++}
++
+ struct State {
+     slots: [Slot; DEVICES],
+     taps: taps::Taps,
++    boarding: BoardingButton,
+     callbacks: Vec<Registration>,
+     /// Asynchronous enumerations, delivered by the next poll.
+     pending: Vec<Event>,
+@@ -1619,6 +1795,7 @@
+             state: Mutex::new(State {
+                 slots: Default::default(),
+                 taps: Default::default(),
++                boarding: BoardingButton::default(),
+                 callbacks: Vec::new(),
+                 pending: Vec::new(),
+                 running: Vec::new(),
+@@ -1642,13 +1819,14 @@
          larp_gpu::queue::on_present(stats::presented);
          let mut auto = AutoHid::default();
          let mut reports = Vec::new();
@@ -182,7 +264,7 @@
              }
          });
          std::thread::spawn(move || {
-@@ -1691,10 +1817,12 @@
+@@ -1691,10 +1869,12 @@
      }
  
      /// Reads the host once; device callbacks run on the calling thread.
@@ -198,7 +280,7 @@
              let asked = Instant::now();
              let mut source = lock(&self.source);
              let wait = asked.elapsed();
-@@ -1710,6 +1838,41 @@
+@@ -1710,6 +1890,41 @@
              (pads, host_ids, ps_slots, keys, scripted, script_b)
          };
          auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
@@ -240,7 +322,7 @@
          {
              let mut targets = lock(&self.motor_targets);
              if mode == playstation::Mode::Native {
-@@ -1719,11 +1882,17 @@
+@@ -1719,11 +1934,17 @@
                      tracing::info!(active, "native PlayStation input");
                  }
              }
@@ -260,7 +342,7 @@
          let hid = reports.first().copied();
          let hid_ps_pad = hid.map(|(_, pad)| pad);
          let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
-@@ -1745,7 +1914,8 @@
+@@ -1745,7 +1966,8 @@
              Default::default()
          };
          let (pad, keys) = menu_input(host_pad, perf_key(keys), back);
@@ -270,7 +352,7 @@
          stats::polled();
          self.deliver(events);
      }
-@@ -1788,7 +1958,7 @@
+@@ -1788,7 +2010,7 @@
  impl State {
      /// A poll's state for the two devices: `pad` the host's pads joined,
      /// `keys` the keyboard's.
@@ -279,7 +361,7 @@
          let now = now();
          let mut events = std::mem::take(&mut self.pending);
          // One hold decision covers the whole poll. Keep sampling the mouse to
-@@ -1800,8 +1970,9 @@
+@@ -1800,8 +2022,9 @@
          // when it is on (`mnk`), with a host pad or without; else the fixed
          // table's keys until a host pad has pressed something (with a pad
          // in the user's hands the keyboard is a keyboard).
@@ -290,6 +372,28 @@
              Some(sample) => (sample.pad, sample.retain_taps),
              None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
              None => (fallback(&keys), false),
+@@ -1810,7 +2033,20 @@
+             note_input(LastInput::KeyboardMouse);
+         }
+         let typed = self.taps.poll(typed, retain_taps, now);
+-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
++        let mut gameplay = with_keys(pad, &typed);
++        let mut keys = keys;
++        if coop_enabled() {
++            let redirect = std::env::var_os("LARP_COOP_PASSENGER_REDIRECT").as_deref() == Some("1".as_ref());
++            let menu = std::env::var_os("LARP_COOP_MENU_OPEN").as_deref() == Some("1".as_ref());
++            if coop_gameplay(&mut gameplay, &mut self.boarding, redirect, menu) {
++                // SAFETY: Windows supports process environment changes across threads.
++                unsafe { std::env::set_var("LARP_COOP_PASSENGER_REQUEST", "1") };
++            }
++            if menu {
++                keys.retain(|k| !matches!(k.virtual_key, 0x08 | 0x0d | 0x25..=0x28));
++            }
++        }
++        self.update(devices, PAD, Some(Value::Pad(gameplay)), now, &mut events);
+         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+         events
+     }
 --- a/apps/larp/src/first_person_fov.rs
 +++ b/apps/larp/src/first_person_fov.rs
 @@ -193,12 +193,22 @@

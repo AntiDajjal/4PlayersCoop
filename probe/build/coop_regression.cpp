@@ -38,6 +38,15 @@ struct DamageCall {
 };
 std::vector<DamageCall> damageCalls;
 
+struct ExclusiveDriverCall {
+    Ref vehicle;
+    Ref driver;
+    int index;
+};
+std::vector<ExclusiveDriverCall> exclusiveDriverCalls;
+Ref missingEntity{};
+bool failExclusiveDriver = false;
+
 struct RemovalMock {
     Ref actor{31, 41};
     Ref protagonist{31, 99};
@@ -157,7 +166,8 @@ std::uint64_t* native_call() {
         ++cameraReleases;
     } else if (hash == shvi_engine_hash("DOES_ENTITY_EXIST")) {
         const Ref ref{args.at(0), args.at(1)};
-        result[0] = valid(ref) && (!removalMock || !same(ref, removalMock->actor) || removalMock->exists);
+        result[0] = valid(ref) && !same(ref, missingEntity) &&
+            (!removalMock || !same(ref, removalMock->actor) || removalMock->exists);
     } else if (removalMock && hash == shvi_engine_hash("PLAYER_PED_ID")) {
         result[0] = removalMock->protagonist.lo;
         result[1] = removalMock->protagonist.hi;
@@ -222,6 +232,8 @@ std::uint64_t* native_call() {
         result[0] = same({args.at(0), args.at(1)}, deadPed);
     } else if (hash == shvi_engine_hash("SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP")) {
         damageCalls.push_back({{args.at(0), args.at(1)}, args.at(2) != 0, static_cast<std::uint32_t>(args.at(3))});
+    } else if (hash == shvi_engine_hash("SET_VEHICLE_EXCLUSIVE_DRIVER")) {
+        exclusiveDriverCalls.push_back({{args.at(0), args.at(1)}, {args.at(2), args.at(3)}, static_cast<int>(args.at(4))});
     }
     else if (hash == shvi_engine_hash("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS")) result[0] = passengers;
     else if (hash == shvi_engine_hash("GET_PED_IN_VEHICLE_SEAT")) {
@@ -1561,6 +1573,173 @@ void test_clone_removal() {
     }
     removalMock = nullptr;
 }
+
+void test_exclusive_driver_guard() {
+    exclusiveDriverCalls.clear();
+    missingEntity = {};
+    failExclusiveDriver = false;
+
+    const Ref carA{10, 1}, carB{10, 2}, p2{20, 1}, p3{20, 2};
+    ExclusiveDriverGuard unsupported(false);
+    unsupported.sync({{carA, p2}});
+    unsupported.release_driver(p2);
+    unsupported.release_all();
+    expect(exclusiveDriverCalls.empty() && !unsupported.active_for(carA, p2),
+           "Unsupported exclusive driver guard must not dispatch natives.");
+
+    ExclusiveDriverGuard guard(true);
+    guard.sync({{carA, p2}});
+    expect(exclusiveDriverCalls.size() == 1 &&
+           same(exclusiveDriverCalls[0].vehicle, carA) &&
+           same(exclusiveDriverCalls[0].driver, p2) &&
+           exclusiveDriverCalls[0].index == 0 &&
+           guard.active_for(carA, p2),
+           "Acquire exclusive driver once for a protected clone vehicle.");
+
+    guard.sync({{carA, p2}});
+    expect(exclusiveDriverCalls.size() == 1,
+           "Steady-state sync must not spam SET_VEHICLE_EXCLUSIVE_DRIVER.");
+
+    guard.sync({{carA, p3}, {carB, p2}});
+    expect(exclusiveDriverCalls.size() == 3 &&
+           same(exclusiveDriverCalls[1].vehicle, carA) && same(exclusiveDriverCalls[1].driver, p3) &&
+           same(exclusiveDriverCalls[2].vehicle, carB) && same(exclusiveDriverCalls[2].driver, p2) &&
+           guard.active_for(carA, p3) && guard.active_for(carB, p2),
+           "Driver swap and second vehicle must update cleanly.");
+
+    guard.release_driver(p3);
+    expect(exclusiveDriverCalls.size() == 4 &&
+           same(exclusiveDriverCalls[3].vehicle, carA) && !valid(exclusiveDriverCalls[3].driver) &&
+           exclusiveDriverCalls[3].index == 0 &&
+           !guard.active_for(carA, p3) && guard.active_for(carB, p2),
+           "Releasing one departing driver must clear only its vehicle with Ref{}.");
+
+    missingEntity = carB;
+    guard.release_all();
+    expect(exclusiveDriverCalls.size() == 4 && !guard.active_for(carB, p2),
+           "Releasing a nonexistent vehicle must clear tracking without calling the native.");
+    missingEntity = {};
+
+    failExclusiveDriver = true;
+    guard.sync({{carA, p2}});
+    expect(exclusiveDriverCalls.size() == 5 && !guard.active_for(carA, p2),
+           "Failed dispatch must not mark exclusive driver as active.");
+    failExclusiveDriver = false;
+
+    guard.sync({{carA, p2}});
+    expect(guard.active_for(carA, p2), "Acquire must succeed once dispatch recovers.");
+    guard.sync({});
+    expect(exclusiveDriverCalls.size() == 7 &&
+           same(exclusiveDriverCalls[6].vehicle, carA) && !valid(exclusiveDriverCalls[6].driver) &&
+           !guard.active_for(carA, p2),
+           "Empty desired set must release exclusive driver so no permanent vehicle state remains.");
+    guard.sync({{carA, p2}});
+    failExclusiveDriver = true;
+    guard.release_driver(p2);
+    expect(guard.active_for(carA, p2), "Failed release must stay tracked.");
+    guard.sync({{carA, p3}});
+    expect(guard.active_for(carA, p2) && !guard.active_for(carA, p3),
+           "Failed replacement must retain the previous guard.");
+    failExclusiveDriver = false;
+    guard.release_all();
+    expect(!guard.active_for(carA, p2) && !valid(exclusiveDriverCalls.back().driver),
+           "Retry release once dispatch recovers.");
+
+    // Passenger seat-hold retention after the clone driver steps out.
+    const Ref p1{20, 0};
+    std::vector<CloneSlot> team(2);
+    team[0].actor = p2;
+    team[1].actor = p3;
+    guard.sync({{carA, p2}});
+    expect(same(guard.driver_for(carA), p2) && !valid(guard.driver_for(carB)),
+           "driver_for must report the current holder only for guarded vehicles.");
+
+    std::vector<ExclusiveDriverGuard::Entry> desired;
+    retain_passenger_driver_guard(true, carA, Ref{}, p1, team, 1000, guard, desired);
+    expect(desired.size() == 1 && same(desired[0].vehicle, carA) && same(desired[0].driver, p2),
+           "P1 seated as passenger must retain the departed driver's exclusive reservation.");
+
+    // Unrelated vehicles without an active guard must remain untouched.
+    desired.clear();
+    retain_passenger_driver_guard(true, carB, Ref{}, p1, team, 1000, guard, desired);
+    expect(desired.empty(), "Unrelated passenger vehicles must not acquire an exclusive driver.");
+
+    // Another live clone boarding the vacant driver seat must receive the reservation seamlessly.
+    team[1].targetVeh = carA;
+    team[1].targetSeat = kDriverSeat;
+    team[1].targetVehUntilMs = 5000;
+    desired.clear();
+    retain_passenger_driver_guard(true, carA, Ref{}, p1, team, 1000, guard, desired);
+    expect(desired.size() == 1 && same(desired[0].vehicle, carA) && same(desired[0].driver, p3),
+           "Another clone boarding the driver seat must supersede the departed driver's hold.");
+    expect(guard.claim_driver(carA, p3) && same(guard.driver_for(carA), p3),
+           "claim_driver must transfer exclusive ownership immediately without releasing first.");
+    team[1].targetVeh = {};
+    team[1].targetSeat = -2;
+    team[1].targetVehUntilMs = 0;
+
+    // Exiting as P1 or losing the held clone must stop retaining the reservation.
+    desired.clear();
+    retain_passenger_driver_guard(false, carA, Ref{}, p1, team, 1000, guard, desired);
+    expect(desired.empty(), "Once P1 exits the vehicle, the departed driver's hold must end.");
+    desired.clear();
+    retain_passenger_driver_guard(true, carA, p1, p1, team, 1000, guard, desired);
+    expect(desired.empty(), "If P1 is already driving, passenger retention must not apply.");
+    team.pop_back(); // remove P3 (current holder)
+    desired.clear();
+    retain_passenger_driver_guard(true, carA, Ref{}, p1, team, 1000, guard, desired);
+    expect(desired.empty(), "A dead or removed holder must not permanently lock the vehicle.");
+
+    // Voluntary front-passenger shuffle: release_for_vehicle + input & rising-edge rules.
+    guard.sync({{carA, p2}, {carB, p3}});
+    failExclusiveDriver = true;
+    expect(!guard.release_for_vehicle(carA) && guard.active_for(carA, p2),
+           "Failed vehicle release must keep guard active so shuffle is not dispatched prematurely.");
+    failExclusiveDriver = false;
+    expect(guard.release_for_vehicle(carA) && !valid(guard.driver_for(carA)) && guard.active_for(carB, p3),
+           "release_for_vehicle must release only the requested vehicle.");
+    expect(guard.release_for_vehicle(carA),
+           "release_for_vehicle on an unguarded vehicle must succeed as a no-op.");
+
+    XInputState shufPads[4]{};
+    bool shufConn[4]{true, false, false, false};
+    WinMmPadInfo shufJoy[kMaxWinMmPads]{};
+    expect(read_protagonist_accel(InputDevice::Keyboard, true, shufPads, shufConn, shufJoy, false, true) &&
+           !read_protagonist_accel(InputDevice::Keyboard, true, shufPads, shufConn, shufJoy, true, true) &&
+           !read_protagonist_accel(InputDevice::None, false, shufPads, shufConn, shufJoy, false, true),
+           "Keyboard accelerate must respect Ctrl and keyboard ownership.");
+    shufPads[0].Gamepad.bRightTrigger = 200;
+    expect(read_protagonist_accel(InputDevice::Pad0, true, shufPads, shufConn, shufJoy, false, false),
+           "Gamepad RT without LT must trigger voluntary shuffle.");
+    shufPads[0].Gamepad.bLeftTrigger = 180;
+    expect(!read_protagonist_accel(InputDevice::Pad0, true, shufPads, shufConn, shufJoy, false, false),
+           "Aiming with LT+RT must not trigger voluntary shuffle.");
+    shufJoy[0].connected = true;
+    shufJoy[0].state.dwButtons = (1u << 7);
+    expect(read_protagonist_accel(InputDevice::Joy0, true, shufPads, shufConn, shufJoy, false, false),
+           "HID R2 without L2 must trigger voluntary shuffle.");
+    shufJoy[0].state.dwButtons = (1u << 7) | (1u << 6);
+    expect(!read_protagonist_accel(InputDevice::Joy0, true, shufPads, shufConn, shufJoy, false, false),
+           "HID L2+R2 drive-by aim must not trigger voluntary shuffle.");
+
+    bool prevAccel = false;
+    expect(!should_shuffle_to_driver(true, false, true, prevAccel, 1000, 0),
+           "Pressing accelerate while driver seat is occupied must not trigger shuffle.");
+    expect(!should_shuffle_to_driver(true, true, true, prevAccel, 1050, 0),
+           "Holding accelerate across driver exit must not accidentally trigger shuffle.");
+    expect(!should_shuffle_to_driver(true, true, false, prevAccel, 1100, 0),
+           "Releasing accelerate must arm the rising-edge detector.");
+    expect(!should_shuffle_to_driver(false, true, true, prevAccel, 1150, 0),
+           "Rear passengers must not shuffle to the driver seat.");
+    should_shuffle_to_driver(true, true, false, prevAccel, 1200, 0);
+    expect(should_shuffle_to_driver(true, true, true, prevAccel, 1250, 0),
+           "Fresh accelerate press by front passenger with vacant driver seat must trigger shuffle.");
+    should_shuffle_to_driver(true, true, false, prevAccel, 1300, 2650);
+    expect(!should_shuffle_to_driver(true, true, true, prevAccel, 1500, 2650),
+           "Cooldown must prevent repeated shuffle triggers mid-animation.");
+
+    guard.release_all();
+}
 }
 
 int main(int argc, char** argv) {
@@ -1574,6 +1753,7 @@ int main(int argc, char** argv) {
     api.native_call_succeeded = [] {
         if (failTrigger && hash == shvi_engine_hash("_SHOOT_TRIGGER_AT_COORDS")) return 0;
         if (failAmmoRead && hash == shvi_engine_hash("GET_PED_AMMO_BY_TYPE")) return 0;
+        if (failExclusiveDriver && hash == shvi_engine_hash("SET_VEHICLE_EXCLUSIVE_DRIVER")) return 0;
         return removalMock && removalMock->failExistence && hash == shvi_engine_hash("DOES_ENTITY_EXIST") ? 0 : 1;
     };
     api.world_get_all = list_mock_peds;
@@ -1585,6 +1765,18 @@ int main(int argc, char** argv) {
         std::puts("Ammo, assisted fire and P1 isolation checks passed.");
         return 0;
     }
+    PassengerEntry passenger;
+    SetEnvironmentVariableA("LARP_COOP_PASSENGER_REQUEST", "1");
+    expect(passenger.take_request() && !passenger.take_request(), "Consume each boarding edge exactly once.");
+    SetEnvironmentVariableA("LARP_COOP_CAMERA_REQUEST", "1");
+    expect(take_host_request("LARP_COOP_CAMERA_REQUEST") && !take_host_request("LARP_COOP_CAMERA_REQUEST"),
+           "A host camera request must trigger once.");
+    CloneInput moving{};
+    moving.moveFwd = moving.steer = 0.75f;
+    moving.sprint = moving.interactPressed = moving.handbrake = moving.weaponCyclePressed = true;
+    reserve_menu_buttons(moving);
+    expect(moving.moveFwd == 0.75f && moving.steer == 0.75f && !moving.sprint && !moving.interactPressed &&
+           !moving.handbrake && !moving.weaponCyclePressed, "Menu navigation preserves walking and steering.");
     expect(test_input_page(), "The plugin must use a supported, coherent host input page and update its route.");
     test_protagonist_input();
     const auto pad = host_gamepad({0x0000800100ff1020, 0x7fff0000});
@@ -1629,10 +1821,58 @@ int main(int argc, char** argv) {
     })), "Skin selection must not substitute an NPC outside the requested radius.");
     const Ref car{1, 0}, actor{2, 0}, teammate{3, 0};
     std::vector<CloneSlot> clones;
+    PassengerBoarding boarding;
+    using Outcome = PassengerBoarding::Result;
+    expect(!boarding.begin(true, car, -1, teammate, 0), "Never request the wheel for P1.");
+    int requests = 0;
+    for (int cycle = 0; cycle < 23; ++cycle) {
+        const auto now = 3200ull * cycle;
+        if (boarding.begin(cycle == 0, car, 0, teammate, now)) ++requests;
+        const auto result = boarding.observe(now + 1900, {}, false, true, true);
+        expect(result == (cycle == 0 ? Outcome::Cancel : Outcome::Idle),
+               "An interrupted entry must stop without triggering another entry.");
+    }
+    expect(requests == 1, "One P1 press cannot start another task in any of 23 cycles.");
+    expect(boarding.begin(true, car, 0, teammate, 80000) &&
+           !boarding.begin(true, car, 1, teammate, 80100) &&
+           boarding.observe(80200, {}, false, true, false) == Outcome::Waiting &&
+           boarding.observe(80500, car, true, true, false) == Outcome::Seated &&
+           !boarding.pending(), "Reserve one passenger seat until confirmed.");
+    expect(boarding.begin(true, car, 1, teammate, 81000) &&
+           boarding.observe(81100, {}, false, false, false) == Outcome::Cancel,
+           "A departing driver must never be forced back into the car.");
+    expect(boarding.begin(true, car, 0, teammate, 82000) &&
+           boarding.observe(82000 + kVehicleEntryTimeoutMs, {}, false, true, false) == Outcome::Cancel &&
+           !boarding.pending(), "Timeout releases the passenger reservation.");
+    expect(boarding.begin(true, car, 0, teammate, 90000) &&
+           boarding.observe(90100, {}, false, true, false, true) == Outcome::Waiting &&
+           boarding.observe(91000, {}, false, true, false) == Outcome::Waiting &&
+           boarding.observe(91500, car, true, true, false) == Outcome::Seated,
+           "Never warp over an observed entry animation.");
+    expect(boarding.begin(true, car, 0, teammate, 92000), "Start an unacknowledged request.");
+    int fallbacks = 0;
+    for (int i = 0; i < 23; ++i) {
+        if (boarding.observe(92000 + 320 * i, {}, false, true, false) == Outcome::FallbackSeat) ++fallbacks;
+    }
+    expect(fallbacks == 1 && boarding.observe(100000, {}, false, true, false) == Outcome::Cancel,
+           "A stalled native request gets only one fallback and must still expire.");
+    expect(boarding.begin(true, car, 1, teammate, 101000) &&
+           boarding.observe(101649, {}, false, true, false) == Outcome::Waiting &&
+           boarding.observe(101650, {}, false, true, false) == Outcome::FallbackSeat &&
+           boarding.observe(101700, car, true, true, false) == Outcome::Seated && !boarding.pending(),
+           "One fallback may confirm the requested passenger seat.");
+    expect(!refresh_driver_idle(true, 0, 1000, 1219) && refresh_driver_idle(true, 0, 1000, 1220) &&
+           !refresh_driver_idle(true, 9, 1000, 1400) && !refresh_driver_idle(false, 0, 1000, 1500),
+           "Refresh only protected idle drivers.");
+    test_exclusive_driver_guard();
     expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == -1, "Empty vehicle should allow a driver.");
     occupants[0] = 4;
     expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == 0, "NPC driver should stay in place.");
     occupants[0] = teammate.lo;
+    expect(unseated_rider(car, actor, teammate, clones), "An unseated rider may join an ally driver.");
+    expect(!unseated_rider(car, teammate, actor, clones), "Driver must be able to exit.");
+    occupants[1] = actor.lo;
+    expect(!unseated_rider(car, actor, teammate, clones), "A seated passenger must be able to exit.");
     occupants[1] = 9;
     expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == 1, "Skip an occupied passenger seat.");
     expect(free_passenger_seat(car, true, {car, 1}, clones, actor, 100) == 2, "Honor protagonist's seat reservation.");
@@ -1648,6 +1888,19 @@ int main(int argc, char** argv) {
     clones.push_back(clone);
     expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == 0, "Honor incoming clone.");
     expect(choose_vehicle_seat(car, true, {}, clones, actor, 200) == -1, "Expire a clone's reservation.");
+    clones[0].recentDriverVeh = car;
+    clones[0].recentDriverUntilMs = 400;
+    clones[0].assignedVeh = car;
+    clones[0].assignedSeat = 0;
+    clones[0].assignedVehUntilMs = 300;
+    expect(choose_vehicle_seat(car, true, {}, clones, actor, 220) == 1,
+           "A momentarily empty wheel and a just-assigned passenger must both stay reserved.");
+    expect(choose_vehicle_seat(car, true, {}, clones, actor, 300) == 0,
+           "A stale passenger reservation expires independently of the protected driver.");
+    expect(choose_vehicle_seat(car, true, {}, clones, actor, 400) == -1,
+           "Driver protection must expire.");
+    clones[0].recentDriverVeh = {};
+    clones[0].assignedVeh = {};
     unavailableSeat = -1;
     expect(choose_vehicle_seat(car, true, {}, clones, actor, 200) == 0, "Respect the engine's free-seat result.");
     passengers = 0;

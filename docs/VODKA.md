@@ -98,4 +98,123 @@ next clone after P2. The plugin now supplies the formation position in the
 creation request on each attempt and skips the immediate teleport.
 On open ground, create P2, P3 and P4 in order. Wait for each READY entry
 in shvi.log. Confirm the game continues rendering and the characters occupy
-separate positions. Remove P3 and create it again. In-game retest pending.
+separate positions. Remove P3 and create it again.
+
+On December 15, 2026, the tester confirmed all four players in game and
+successful creation and removal of P3 on build 6ff9b84 (formation-spawn).
+The 17:18:11 session logged one exhausted spawn retry sequence, then all
+four slots active at 17:20:17 without the previous stall. P3 and P4 had
+no assigned device at creation. Independent input on four controllers
+remains unverified. Milestone sign-off is pending.
+
+See the [functional audit against v1.1.0](VODKA-AUDIT.md) for coverage and open checks.
+
+## Boarding and menu retest (coop-boarding-v3 / live-menu)
+
+The 18:51:45 session on the previous build recorded two HID controllers,
+P1 on keyboard, P2 and P3 on pads and P4 initially unassigned. F6 toggled
+cursor lock three times. The host lacked LARP's passenger request forwarding.
+The plugin also muted gameplay on ordinary menu pages. The exact sequence
+that displaced the driver was not captured.
+
+- On foot, use F6 twice, then Ctrl+6 twice. Verify that only Shift+F6
+  releases the cursor in COOP. Control and stock keep the original F6.
+- Open F8 outside Testing. Walk with WASD and both left sticks at once.
+  Use arrows or D-pad to navigate without steering the menu with the sticks.
+- Stop a four-seat car with P2 driving. Use F with P1 and Y/Triangle with
+  P3. Check that both enter different seats and can leave independently.
+  Repeat with P3 and P4 driving. Try simultaneous entry and a full car.
+  If a rider is hanging on the outside, press enter once and note the result.
+- Look in the session SHVI log for "received host passenger request",
+  "protagonist assigned a free passenger seat", "boarding seat=" and
+  "unseated rider". Note player, device, time and current driver on failure.
+
+Only the VODKA host remaps F6. Menu and seat handling are shared plugin
+changes. The tester confirmed the other fixes, including clone passengers,
+but P1 still displaced P2. The 19:15:30 SHVI log shows two P1 requests
+followed by two passenger placements. It did not record the driver afterward.
+
+## P1 passenger retest (coop-passenger-v3 / p1-seat)
+
+VODKA now consumes the redirected boarding press through release. Previously
+the game could receive the held button again as soon as P1 entered the car.
+The previous p1-seat plugin tried to restore the driver for 2.5 seconds.
+In the 19:25:45 session one host request led to 23 P1 placements and 22
+driver restorations. A driver confirmation was followed by another forced
+entry roughly 0.7 seconds later. The tester observed repeated interruptions
+to driving. The original cause of the first ejection is still uncertain.
+
+## Single passenger task (coop-passenger-v3 / single-boarding)
+
+The plugin now sends one native passenger entry task per explicit request.
+While P1 approaches the car the seat is reserved for up to eight seconds.
+An interruption never requests another entry. That build never locked doors, warped P1 or returned the driver to the wheel.
+
+Stop with P2 driving, approach the passenger door as P1 and tap F once.
+Let the entry animation finish, then drive for at least 15 seconds.
+Check that P1 remains a passenger and P2 keeps control continuously.
+Exit and repeat with P3 already in another passenger seat. Check that P2
+can still leave voluntarily. Record the time of any interruption or refusal.
+Look in the session SHVI log for "P1 passenger task requested" followed
+by a seating or cancellation message. In-game and LARP retests remain open.
+
+## Passenger fallback retest (coop-passenger-v3 / passenger-fallback)
+
+The 19:36:10 session requested seat 0 at 19:37:54.685 and closed before the
+eight-second deadline. The tester reported that P1 did not board.
+The new plugin checks for a native approach. If none is observed after
+650 ms, it can issue TASK_WARP_PED_INTO_VEHICLE once for the same seat
+after rechecking distance, occupancy and teammate driver. It also refreshes
+the stopped driver's idle task while P1 boards or rides. A 2.5-second
+observation logs both occupants without repositioning either one.
+
+With P2 at the wheel, stand beside the passenger door, tap F once and wait
+ten seconds without pressing it again. Drive for 15 seconds, then let P1
+exit. Check play-coop-*.shvi.log for P1 boarding, fallback and passenger
+check messages. A clean pass requires uninterrupted driver control.
+In the 19:53:40 session P1 reached seat 0 after one fallback at 659 ms.
+The original driver was present at 677 ms and absent 2.5 seconds later,
+while P1 still occupied the passenger seat. Idle refresh alone was insufficient.
+
+## Exclusive driver test (coop-passenger-v3 / driver-guard)
+
+Reserve the wheel for the current clone driver with SET_VEHICLE_EXCLUSIVE_DRIVER
+when P1 is nearby, boarding or riding. Release slot 0 with an empty ped reference
+when protection ends. Failed releases remain tracked for cleanup. No driver
+reseating or repeated passenger tasks are added. The local build's native
+accepts indices 0 and 1 and has a clear path for a null ped. A successful
+dispatch alone cannot prove that the engine enforces the reservation.
+
+Repeat with P2 driving and P1 entering once. Drive for 15 seconds, then
+exit voluntarily as P2 and check P1 can take the wheel. Verify the release
+log. If P2 leaves unexpectedly, capture the P1 passenger driver lost line
+and the subsequent passenger check. In the 20:06:08 session P1 stayed in seat 0
+with P2 at the wheel for ~30 seconds without ejecting P2, confirming
+`SET_VEHICLE_EXCLUSIVE_DRIVER` prevents takeover while active. However,
+releasing the reservation immediately on `TASK_LEAVE_VEHICLE` caused P1 to
+shove/shuffle into the driver seat as P2 stepped out.
+
+## Passenger seat hold (coop-passenger-v3 / passenger-seat-hold)
+
+Retain the vehicle's `SET_VEHICLE_EXCLUSIVE_DRIVER` reservation while P1 remains
+seated as a passenger, even while the clone driver exits and stands outside.
+The engine's seat-shuffle gate (`IsAllowedToDrive`) blocks P1 from shoving the
+departing driver or auto-shuffling into the vacant driver seat while allowing
+the original driver to re-enter seat -1. If another live clone boards seat -1,
+ownership transfers atomically before `TASK_ENTER_VEHICLE`. Releasing occurs as
+soon as P1 exits the vehicle (or the held clone dies/is removed), restoring
+normal solo driving for P1. Confirmed in-game: P1 stays seated in seat 0 when P2
+steps out and P2 can re-enter the driver seat.
+
+## Voluntary front-passenger shuffle (coop-passenger-v3 / passenger-shuffle)
+
+Allow whoever is seated in front passenger seat `0` (P1 or any clone P2-P4) to
+move voluntarily into a vacant, unreserved driver seat `-1` on a fresh press of
+their accelerate control (`W` on keyboard without `Ctrl`, `RT`/`R2` on gamepad
+without aiming `LT`/`L2`). For P1, the vehicle's exclusive-driver guard is
+released first and `TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT(ped, veh, -1)` is
+dispatched (verified in build `1794606036` at `0x1444DE150` to take the target
+script seat index). For clones, ownership transfers to the shuffling clone while
+reserving seat `-1` and suppressing passenger drive-by during the animation.
+Confirmed in-game: P1 and clones stay seated when the driver steps out and can
+shuffle voluntarily to the driver seat on accelerate without accidental triggers.
