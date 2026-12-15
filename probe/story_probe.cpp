@@ -1229,13 +1229,39 @@ auto next_spawn(std::vector<PendingSpawn>& queue) {
     return std::find_if(queue.begin(), queue.end(), [](const PendingSpawn& spawn) { return !spawn.sample; });
 }
 
-bool start_spawn(std::unique_ptr<trainer::Trainer>& sample, Ref player, const char* tag) {
+Vec3 spot_near_player(Ref player, bool hasForward, int cloneIdx);
+
+// Place each clone in formation in the creation request. Teleporting a newly
+// confirmed actor from the script tick can block the game thread on VODKA.
+trainer::Trainer::ScriptCall clone_creation(std::size_t slot, trainer::Trainer::ScriptCall call) {
+    return [slot, call](std::uint32_t program, std::uint32_t offset, const std::uint64_t* args,
+                        std::uint32_t count, std::uint64_t* result, std::uint32_t results) -> int {
+        // Only the pinned trainer's CreatePed wrapper has this argument layout.
+        if (program != 0x48391B87u || offset != 0x18247u)
+            return call(program, offset, args, count, result, results);
+        std::array<std::uint64_t, 13> request{};
+        if (!args || count != request.size() || slot >= kMaxClones) return SHVI_E_INVALID_ARG;
+        // Re-read P1 on every refused attempt rather than retaining a stale reference.
+        const Ref player = A::PLAYER_PED_ID();
+        if (!dispatched() || !valid(player)) return SHVI_E_NOT_READY;
+        const Vec3 target = spot_near_player(player, true, static_cast<int>(slot));
+        if (!finite(target)) return SHVI_E_NOT_READY;
+        std::copy_n(args, count, request.begin());
+        request[1] = shvi_f2u(target.x) | (shvi_f2u(target.y) << 32);
+        request[2] = shvi_f2u(target.z);
+        return call(program, offset, request.data(), count, result, results);
+    };
+}
+
+bool start_spawn(std::unique_ptr<trainer::Trainer>& sample, Ref player, std::size_t slot, const char* tag) {
     const auto* api = shvi::api();
     if (!SHVI_API_HAS(api, script_object_unpin) || !api->script_object_pin || !api->script_object_unpin) {
         api->log("story_probe: clone creation requires ScriptHook VI task pins");
         return false;
     }
     sample = std::make_unique<trainer::Trainer>();
+    sample->SetScriptCall([] { return SHVI_API_HAS(shvi::api(), script_function_call); },
+                          clone_creation(slot, shvi::script_function_call));
     sample->settings.requireSpawnTaskResult = true;
     sample->settings.showStatus = false;
     sample->Refresh();
@@ -2992,6 +3018,7 @@ bool refresh_walk_task(const CloneSlot& clone, float heading, float pace, std::u
 
 Vec3 spot_near_player(Ref player, bool hasForward, int cloneIdx) {
     Vec3 pos = A::GET_ENTITY_COORDS(player, true);
+    if (!dispatched()) return Vec3{NAN, NAN, NAN};
     if (!finite(pos)) return pos;
     float fx = 1.0f, fy = 0.0f;
     if (hasForward) {
@@ -4439,12 +4466,9 @@ void run(void*) {
                             slot.device = preferences.device;
                         }
                     }
-                    const Vec3 target = spot_near_player(player, hasForward, static_cast<int>(slot.slotId));
+                    api->log("story_probe: clone task confirmed; initializing without teleport");
                     lock_clone_ai(confirmed, player);
                     if (hasClearTask) A::CLEAR_PED_TASKS(confirmed, true, true);
-                    if (finite(target)) {
-                        A::SET_ENTITY_COORDS(confirmed, target, false, false, false, false, -1.0f);
-                    }
                     if (hasStand) A::TASK_STAND_STILL(confirmed, -1);
                     arm_clone(slot, hasGiveWpnCol);
                     const bool hadClones = !clones.empty();
@@ -4488,7 +4512,7 @@ void run(void*) {
                     pendingSpawns.erase(queued);
                     set_status("The game could not create this player here. Try again.");
                 }
-            } else if (start_spawn(retry.sample, player, "queued spawn requested near player")) {
+            } else if (start_spawn(retry.sample, player, retry.slotId, "queued spawn requested near player")) {
                 retry.startMs = tNow;
                 retry.slowReported = false;
             } else {

@@ -77,7 +77,18 @@ def build_host(host):
                    cwd=host, env=env, check=True)
 
 
-def stage(host, release, portable, core):
+def build_plugin(hook, out):
+    subprocess.run(["cmake", "-S", ROOT / "probe", "-B", out, "-G", "Visual Studio 17 2022",
+                    "-A", "x64", "-T", "v143", "-DCMAKE_SYSTEM_VERSION=10.0.22621.0",
+                    f"-DSHVI_SOURCE_DIR={hook}"], check=True)
+    subprocess.run(["cmake", "--build", out, "--config", "Release", "--target",
+                    "story_probe", "coop_regression"], check=True)
+    subprocess.run(["ctest", "--test-dir", out, "-C", "Release", "--no-tests=error",
+                    "--output-on-failure"], check=True)
+    return out / "Release/story_probe.asi"
+
+
+def stage(host, release, portable, core, plugin):
     if digest(release) != ZIP_SHA:
         raise ValueError("Expected the official v1.1.0 Windows x64 ZIP")
     if not (portable / "vodka-portable.txt").is_file():
@@ -96,15 +107,17 @@ def stage(host, release, portable, core):
         raise FileExistsError("Keep previous builds separate. Choose a fresh test destination.")
     runtime.mkdir()
     with zipfile.ZipFile(release) as z:
-        for name in ["plugins/story_probe.asi", "coop.ini", "natives/1794606036.json"]:
+        for name in ["coop.ini", "natives/1794606036.json"]:
             dest = runtime / "shvi" / name
             dest.parent.mkdir(exist_ok=True, parents=True)
             dest.write_bytes(z.read("runtime/shvi/" + name))
+    (runtime / "shvi/plugins").mkdir()
+    shutil.copyfile(plugin, runtime / "shvi/plugins/story_probe.asi")
     shutil.copyfile(core, runtime / "shvi/shvi_core.dll")
     shutil.copyfile(exe, deployed)
     files = [deployed, runtime / "shvi/shvi_core.dll", runtime / "shvi/plugins/story_probe.asi",
              runtime / "shvi/natives/1794606036.json"]
-    manifest = dict(vodka=REV, coop=RELEASE, abi="1.8", windowsZip=ZIP_SHA, sourceZip=SOURCE_SHA,
+    manifest = dict(vodka=REV, coop=RELEASE, pluginBuild="formation-spawn", abi="1.8", windowsZip=ZIP_SHA, sourceZip=SOURCE_SHA,
                     input="native HID + XInput", hostBuild=HOST_BUILD,
                     patches={p: digest(ROOT / p) for p in [*PATCHES, CORE_PATCH]},
                     files={p.relative_to(portable).as_posix(): digest(p) for p in files})
@@ -128,4 +141,6 @@ if __name__ == "__main__":
     core = build_core(source, ROOT / "probe/build/vodka-core")
     subprocess.run(["cargo", "test", "--locked", "-p", "larp-hle", "--lib", "gameinput::"],
                    cwd=host, check=True)
-    stage(host, args.release, args.portable, core)
+    plugin = build_plugin(ROOT / "probe/build/vodka-core/source/scripthook-vi",
+                          ROOT / "probe/build/vodka-plugin")
+    stage(host, args.release, args.portable, core, plugin)

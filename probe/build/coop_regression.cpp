@@ -452,7 +452,7 @@ void test_clone_creation_recovery() {
     removalMock = nullptr;
 }
 
-void test_slow_clone_creation() {
+void test_slow_clone_creation(std::size_t slot, float expectedY) {
     RemovalMock engine;
     removalMock = &engine;
     engine.protagonist = {11, 1};
@@ -468,12 +468,17 @@ void test_slow_clone_creation() {
     sample.settings.requireSpawnTaskResult = true;
     sample.SetClock([&] { return clock; });
     sample.SetExists([](const char*) { return true; });
-    sample.SetScriptCall([] { return true; }, [&](std::uint32_t, std::uint32_t, const std::uint64_t*,
-                                                std::uint32_t, std::uint64_t* result, std::uint32_t) {
-        ++requests;
-        *result = task;
-        return SHVI_OK;
-    });
+    sample.SetScriptCall([] { return true; }, clone_creation(slot,
+        [&](std::uint32_t, std::uint32_t, const std::uint64_t* args,
+            std::uint32_t count, std::uint64_t* result, std::uint32_t) {
+            expect(count == 13 && args[0] == 42 && args[6] == 1 && args[10] == 1,
+                   "Clone placement must preserve model and creation flags.");
+            expect(args[1] == (shvi_f2u(3.5f) | (shvi_f2u(expectedY) << 32)) && args[2] == 0,
+                   "Each slot must use its formation position in the original request.");
+            ++requests;
+            *result = task;
+            return SHVI_OK;
+        }));
     sample.SetPin([&](std::uint64_t object, std::uint64_t* pin) {
         expect(object == task, "The trainer must pin the exact creation request.");
         ++pins;
@@ -1606,7 +1611,9 @@ int main(int argc, char** argv) {
     test_ammo();
     test_main_menu_layout();
     test_solo_camera_and_testing();
-    test_slow_clone_creation();
+    test_slow_clone_creation(0, 0.0f);
+    test_slow_clone_creation(1, -1.6f);
+    test_slow_clone_creation(2, 1.6f);
     test_clone_creation_recovery();
     test_dead_clone();
     test_device_recovery();

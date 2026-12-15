@@ -1,6 +1,6 @@
 # VODKA 0.7.3 local two-controller check
 
-This is an uncommitted Windows x64 experiment based on 4PlayersCoop v1.1.0.
+This is a local Windows x64 experiment based on 4PlayersCoop v1.1.0.
 Use an independent portable test installation with its own data, cache, bindings
 and launcher configuration. The game directory still points at the installed title.
 Keep the normal VODKA launcher closed while running COOP.
@@ -25,9 +25,9 @@ keyboard/mouse emulation when the plugin requests a pad or mute. The portable
 reads XInput and native PlayStation HID. Adaptive effects remain disabled.
 Use the physical DualShock 4 directly. Avoid exposing its virtual Xbox copy
 at the same time. Live devices retain their slots while another disconnects.
-The ASI, NativeDB and initial INI come from the Windows ZIP. The VODKA recipe
+The NativeDB and initial INI come from the Windows ZIP. The VODKA recipe
 adds patches/shvi-idle-overlay.patch to the published SHVI source and builds
-the DLL locally. The LARP recipe is unchanged. The INI is
+the DLL locally. It also builds the ASI from this worktree and runs coop_regression. The LARP recipe is unchanged. The INI is
 editable. Component hashes and patch origins are in coop-runtime/local.json.
 
 ## P1 frame time comparison
@@ -89,4 +89,13 @@ Start a fresh COOP session on foot. Create P2 and check that Dynamic camera
 turns on automatically. Move apart and back together, then toggle Ctrl+6
 off and on. Remove P2 and check that the original camera returns.
 In shvi.log, look for "scene camera, control heading and viewport hooks installed".
-In-game verification of this fix is pending.
+The dynamic camera was confirmed in game with P2.
+
+## Clone creation check
+
+The first camera build stalled in SET_ENTITY_COORDS while initializing the
+next clone after P2. The plugin now supplies the formation position in the
+creation request on each attempt and skips the immediate teleport.
+On open ground, create P2, P3 and P4 in order. Wait for each READY entry
+in shvi.log. Confirm the game continues rendering and the characters occupy
+separate positions. Remove P3 and create it again. In-game retest pending.

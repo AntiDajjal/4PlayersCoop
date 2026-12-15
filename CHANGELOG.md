@@ -4,6 +4,7 @@ All notable changes to 4PlayersCoop are documented here, following [Keep a Chang
 
 ## Unreleased
 
+- Create clones directly in formation to avoid a game-thread stall during the initial teleport.
 - Added a local VODKA 0.7.3 host experiment for two players with XInput and native PlayStation HID. See [the test guide](docs/VODKA.md).
 - Reserved the scene camera call for SHVI in VODKA COOP to avoid a conflict with the first-person FOV override.
 
