@@ -67,7 +67,7 @@ def compile_all(root):
             '--no-tests=error', '--output-on-failure')
 
         cases = ElementTree.parse(report).findall('testcase')
-        if len(cases) != (12 if folder == 'core' else 1) or any(
+        if len(cases) != (13 if folder == 'core' else 1) or any(
                 case.get('status') != 'run' or case.find('skipped') is not None for case in cases):
             raise ValueError(f'Incomplete test run: {report}')
 

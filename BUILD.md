@@ -74,7 +74,7 @@ try {
 } finally { subst.exe $drive /d }
 ~~~
 
-The co-op executable includes `bridge_regression.cpp`. Each build checks all 13 CTest cases (including ten WARP cases) plus the host Rust unit suites.
+The co-op executable includes `bridge_regression.cpp`. Each build checks all 14 CTest cases (including eleven WARP cases) plus the host Rust unit suites.
 
 ## Generate the release pair
 
