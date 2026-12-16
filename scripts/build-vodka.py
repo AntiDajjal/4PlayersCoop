@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REV = "bd9b7c28d36625fc541f960445a4099ea6f001ff"
 RELEASE = "7ce334bee66ffcace2891b890b36960861c4e4b0"
 ZIP_SHA = "d0de64e46e6bf94604fb63b93d0cbfb317afed0f3459c5cfbc023a9eb6982220"
-HOST_BUILD = "coop-passenger-v3"
+HOST_BUILD = "coop-camera-pause-v4"
 TARGET = "x86_64-pc-windows-msvc"
 SOURCE_SHA = "ec066c88432460f7bdad643d4012c275e16d980a36bfcebdeb80ce75ab67ff91"
 CORE_PATCH = "patches/shvi-idle-overlay.patch"
@@ -117,7 +117,7 @@ def stage(host, release, portable, core, plugin):
     shutil.copyfile(exe, deployed)
     files = [deployed, runtime / "shvi/shvi_core.dll", runtime / "shvi/plugins/story_probe.asi",
              runtime / "shvi/natives/1794606036.json"]
-    manifest = dict(vodka=REV, coop=RELEASE, pluginBuild="passenger-shuffle", abi="1.8", windowsZip=ZIP_SHA, sourceZip=SOURCE_SHA,
+    manifest = dict(vodka=REV, coop=RELEASE, pluginBuild="skin-changer-v5", abi="1.8", windowsZip=ZIP_SHA, sourceZip=SOURCE_SHA,
                     input="native HID + XInput", hostBuild=HOST_BUILD,
                     patches={p: digest(ROOT / p) for p in [*PATCHES, CORE_PATCH]},
                     files={p.relative_to(portable).as_posix(): digest(p) for p in files})

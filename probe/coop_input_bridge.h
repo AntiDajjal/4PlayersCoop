@@ -20,6 +20,7 @@ class Bridge {
 public:
     bool Read(Snapshot& snapshot);
     void SetRoute(Route route) const;
+    void SetCameraRoute(Route route) const;
 
 private:
     void* page_ = nullptr;

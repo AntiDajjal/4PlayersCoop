@@ -234,6 +234,9 @@ std::uint64_t* native_call() {
         damageCalls.push_back({{args.at(0), args.at(1)}, args.at(2) != 0, static_cast<std::uint32_t>(args.at(3))});
     } else if (hash == shvi_engine_hash("SET_VEHICLE_EXCLUSIVE_DRIVER")) {
         exclusiveDriverCalls.push_back({{args.at(0), args.at(1)}, {args.at(2), args.at(3)}, static_cast<int>(args.at(4))});
+    } else if (hash == shvi_engine_hash("SET_ENTITY_COORDS") ||
+               hash == shvi_engine_hash("SET_ENTITY_COORDS_NO_OFFSET")) {
+        // Captured in `hash` and `args` for teleport_ped_safe(_exact) regression checks.
     }
     else if (hash == shvi_engine_hash("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS")) result[0] = passengers;
     else if (hash == shvi_engine_hash("GET_PED_IN_VEHICLE_SEAT")) {
@@ -1738,6 +1741,91 @@ void test_exclusive_driver_guard() {
     expect(!should_shuffle_to_driver(true, true, true, prevAccel, 1500, 2650),
            "Cooldown must prevent repeated shuffle triggers mid-animation.");
 
+    // Character swap planner and model/position override in clone_creation.
+    const Ref pcChester{90, 1};
+    const std::uint64_t chesterModel = 0x979140B54D3C357Bull;
+    const std::uint64_t bareMale = 0x64C136F030398043ull;
+    const auto defPlan = plan_character_swap(0u, kModelPlayerLucia, true, true, {}, false, 0);
+    expect(defPlan && defPlan->mode == CharacterSwapMode::ModelSpawn &&
+           defPlan->modelKey == kModelPlayerLucia && defPlan->fallbackModelKey == 0,
+           "Default character swap must spawn a fresh clone matching P1's current protagonist model.");
+    const auto luciaPlan = plan_character_swap(kPersCharPlayerLucia, kModelPlayerJason, true, true, pcChester, true, kModelPlayerLucia);
+    expect(luciaPlan && luciaPlan->mode == CharacterSwapMode::ModelSpawn && luciaPlan->modelKey == kModelPlayerLucia,
+           "Protagonist swaps (Jason/Lucia) must use direct 64-bit ModelSpawn even when perschar is busy.");
+    const auto jasonPlan = plan_character_swap(kPersCharPlayerJason, kModelPlayerLucia, false, false, {}, false, kModelPlayerJason);
+    expect(jasonPlan && jasonPlan->mode == CharacterSwapMode::ModelSpawn && jasonPlan->modelKey == kModelPlayerJason,
+           "Jason swap must work via direct 64-bit ModelSpawn without perschar natives.");
+    const auto chesterPers = plan_character_swap(0x89F3B0F2u, kModelPlayerLucia, true, true, pcChester, false, chesterModel);
+    expect(chesterPers && chesterPers->mode == CharacterSwapMode::PersChar &&
+           same(chesterPers->persChar, pcChester) && chesterPers->fallbackModelKey == chesterModel,
+           "Available story characters must try async PersChar first and retain their ModelKey fallback.");
+    const auto chesterBusy = plan_character_swap(0x89F3B0F2u, kModelPlayerLucia, true, true, pcChester, true, chesterModel);
+    expect(chesterBusy && chesterBusy->mode == CharacterSwapMode::ModelSpawn && chesterBusy->modelKey == chesterModel,
+           "Busy or unregistered story perschar must fall back immediately to a valid non-bare ModelKey.");
+    const auto bareOnly = plan_character_swap(0x03114189u, kModelPlayerLucia, true, true, pcChester, true, bareMale);
+    expect(!bareOnly, "Bare ambient body meshes must never be spawned directly via ModelSpawn.");
+    const auto bareWithPers = plan_character_swap(0x03114189u, kModelPlayerLucia, true, true, pcChester, false, bareMale);
+    expect(bareWithPers && bareWithPers->mode == CharacterSwapMode::PersChar && bareWithPers->fallbackModelKey == 0,
+           "PersChar with a bare ambient model must use PersChar without a bare-body fallback.");
+    expect(std::string(default_character_name_for_model(kModelPlayerLucia)) == "Lucia" &&
+           std::string(default_character_name_for_model(kModelPlayerJason)) == "Jason" &&
+           std::string(default_character_name_for_model(0x1234ull)) == "Default",
+           "Default character label must match the active protagonist model.");
+    const auto* jasonDef = find_story_skin_def(kPersCharPlayerJason);
+    const auto* luciaDef = find_story_skin_def(kPersCharPlayerLucia);
+    const auto* storyLuciaDef = find_story_skin_def(kPersCharStoryLucia);
+    expect(jasonDef && jasonDef->fallbackModel == kModelPlayerJason &&
+           luciaDef && luciaDef->fallbackModel == kModelPlayerLucia &&
+           storyLuciaDef && storyLuciaDef->fallbackModel == kModelPlayerLucia,
+           "Protagonist fallback model keys must map Jason to player_story000_01 and Lucia to player_story000_00.");
+
+    std::array<std::uint64_t, 13> rawArgs{};
+    rawArgs[0] = kModelPlayerJason;
+    std::array<std::uint64_t, 13> capturedArgs{};
+    auto captureCall = [&](std::uint32_t, std::uint32_t, const std::uint64_t* a, std::uint32_t n,
+                           std::uint64_t*, std::uint32_t) -> int {
+        std::copy_n(a, n, capturedArgs.begin());
+        return SHVI_OK;
+    };
+    const Vec3 fixedSpot{12.5f, -4.25f, 3.5f};
+    std::uint64_t dummyRes = 0;
+    RemovalMock swapMock{};
+    swapMock.protagonist = p1;
+    removalMock = &swapMock;
+    const auto wrappedSwap = clone_creation(0, captureCall, kModelPlayerLucia, fixedSpot);
+    const int swapRc = wrappedSwap(0x48391B87u, 0x18247u, rawArgs.data(), static_cast<std::uint32_t>(rawArgs.size()), &dummyRes, 1);
+    removalMock = nullptr;
+    expect(swapRc == SHVI_OK &&
+           capturedArgs[0] == kModelPlayerLucia &&
+           capturedArgs[1] == (shvi_f2u(fixedSpot.x) | (shvi_f2u(fixedSpot.y) << 32)) &&
+           capturedArgs[2] == shvi_f2u(fixedSpot.z),
+           "clone_creation must apply explicit 64-bit model override and fixed spawn position when provided.");
+
+    hash = 0;
+    args.clear();
+    teleport_ped_safe(p2, fixedSpot);
+    expect(hash == shvi_engine_hash("SET_ENTITY_COORDS") && args.size() >= 9 &&
+           args[0] == p2.lo && args[1] == p2.hi && args[4] == 1u &&
+           args[5] == 0u && args[6] == 0u && args[7] == 0u,
+           "teleport_ped_safe must set keepTasks=true (arg 3) to skip the blocking task-teardown wait on VODKA.");
+
+    hash = 0;
+    args.clear();
+    teleport_ped_safe_exact(p2, fixedSpot, true);
+    expect(hash == shvi_engine_hash("SET_ENTITY_COORDS_NO_OFFSET") && args.size() >= 8 &&
+           args[0] == p2.lo && args[1] == p2.hi && args[4] == 1u &&
+           args[5] == 0u && args[6] == 0u,
+           "teleport_ped_safe_exact must use SET_ENTITY_COORDS_NO_OFFSET with keepTasks=true (arg 3) for exact center Z.");
+
+    expect(vehicle_camera_route(false, true, false, InputDevice::Pad1) ==
+               static_cast<coop_input::Route>(static_cast<std::uint32_t>(coop_input::Route::Controller1) + 1) &&
+           vehicle_camera_route(false, true, false, InputDevice::Keyboard) == coop_input::Route::Keyboard &&
+           vehicle_camera_route(false, true, true, InputDevice::Pad1) == coop_input::Route::Legacy &&
+           vehicle_camera_route(false, false, false, InputDevice::Pad1) == coop_input::Route::Legacy &&
+           vehicle_camera_route(true, true, false, InputDevice::Pad1) == coop_input::Route::Legacy &&
+           vehicle_camera_route(false, true, false, InputDevice::None) == coop_input::Route::Legacy,
+           "Driver vehicle camera route must hand camera control to the clone driver unless P1 aims or gameplay is blocked.");
+
     guard.release_all();
 }
 }
@@ -1865,46 +1953,68 @@ int main(int argc, char** argv) {
            !refresh_driver_idle(true, 9, 1000, 1400) && !refresh_driver_idle(false, 0, 1000, 1500),
            "Refresh only protected idle drivers.");
     test_exclusive_driver_guard();
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == -1, "Empty vehicle should allow a driver.");
+    const Ref seatProtagonist{77, 0};
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == -1,
+           "Empty vehicle should allow a driver.");
     occupants[0] = 4;
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == 0, "NPC driver should stay in place.");
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == -1,
+           "NPC driver must be targeted for carjacking in seat -1.");
+    occupants[0] = seatProtagonist.lo;
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == 0,
+           "Protagonist driver must keep the wheel while clones board as passengers.");
     occupants[0] = teammate.lo;
     expect(unseated_rider(car, actor, teammate, clones), "An unseated rider may join an ally driver.");
     expect(!unseated_rider(car, teammate, actor, clones), "Driver must be able to exit.");
     occupants[1] = actor.lo;
     expect(!unseated_rider(car, actor, teammate, clones), "A seated passenger must be able to exit.");
+    occupants[0] = seatProtagonist.lo;
     occupants[1] = 9;
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == 1, "Skip an occupied passenger seat.");
-    expect(free_passenger_seat(car, true, {car, 1}, clones, actor, 100) == 2, "Honor protagonist's seat reservation.");
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == 1,
+           "Skip an occupied passenger seat.");
+    expect(free_passenger_seat(car, true, {car, 1}, clones, actor, 100) == 2,
+           "Honor protagonist's seat reservation.");
     occupants[2] = occupants[3] = 9;
-    expect(!choose_vehicle_seat(car, true, {}, clones, actor, 100), "Reject a full vehicle.");
+    expect(!choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100),
+           "Reject a full ally-driven vehicle.");
+    occupants[0] = 4;
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == -1,
+           "Carjack an NPC driver even when all passenger seats are full.");
     occupants[0] = occupants[1] = occupants[2] = occupants[3] = 0;
-    expect(choose_vehicle_seat(car, true, {car, -1}, clones, actor, 100) == 0, "Honor incoming protagonist.");
+    expect(choose_vehicle_seat(car, true, {car, -1}, seatProtagonist, clones, actor, 100) == 0,
+           "Honor incoming protagonist.");
     CloneSlot clone{};
     clone.actor = teammate;
     clone.targetVeh = car;
     clone.targetSeat = -1;
     clone.targetVehUntilMs = 200;
     clones.push_back(clone);
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 100) == 0, "Honor incoming clone.");
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 200) == -1, "Expire a clone's reservation.");
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == 0,
+           "Honor incoming clone.");
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 200) == -1,
+           "Expire a clone's reservation.");
+    occupants[0] = teammate.lo;
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 200) == 0,
+           "Teammate clone driver must keep the wheel while other clones board as passengers.");
+    occupants[0] = 0;
     clones[0].recentDriverVeh = car;
     clones[0].recentDriverUntilMs = 400;
     clones[0].assignedVeh = car;
     clones[0].assignedSeat = 0;
     clones[0].assignedVehUntilMs = 300;
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 220) == 1,
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 220) == 1,
            "A momentarily empty wheel and a just-assigned passenger must both stay reserved.");
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 300) == 0,
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 300) == 0,
            "A stale passenger reservation expires independently of the protected driver.");
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 400) == -1,
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 400) == -1,
            "Driver protection must expire.");
     clones[0].recentDriverVeh = {};
     clones[0].assignedVeh = {};
     unavailableSeat = -1;
-    expect(choose_vehicle_seat(car, true, {}, clones, actor, 200) == 0, "Respect the engine's free-seat result.");
+    expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 200) == 0,
+           "Respect the engine's free-seat result when no NPC occupies the driver seat.");
     passengers = 0;
-    expect(!choose_vehicle_seat(car, true, {}, clones, actor, 200), "Reject a vehicle without a passenger seat.");
+    expect(!choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 200),
+           "Reject a vehicle without a passenger seat.");
     std::vector<CloneSlot> sparseClones(2);
     sparseClones[0].slotId = 2;
     sparseClones[1].slotId = 0;
