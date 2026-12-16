@@ -1,39 +1,42 @@
-# 4PlayersCoop v1.1.0 controls
+# 4PlayersCoop v2.0.0 controls
 
 [Back to the setup guide](README.md) · [Device assignments](#device-assignments) · [Vehicles](#vehicles) · [Testing](#testing) · [Fallback shortcuts](#fallback-shortcuts)
 
-P1 is the native Story Mode protagonist. P2, P3 and P4 are co-op characters with their own controls. PlayStation labels assume the standard button layout exposed to the host.
+P1 is the native Story Mode protagonist. P2, P3 and P4 are co-op characters with their own controls. PlayStation labels assume the standard button layout exposed via VODKA's native DualShock 4 / DualSense HID reader or XInput.
 
-For the [local VODKA test](docs/VODKA.md), choose explicit slots.
-With one DualShock 4, set P1 to Keyboard first and give Controller 1 to P2.
-In VODKA COOP, the first clone should enable Dynamic camera automatically.
-The custom first-person FOV setting is inactive while COOP is loaded.
-F8 opens COOP. In VODKA COOP, F6 also toggles Dynamic camera and Shift+F6 toggles cursor lock. Use F10 for VODKA settings, including vehicle auto-centering.
+## Host & camera shortcuts (VODKA v0.7.3)
+
+- **F8**: open or close the 4PlayersCoop menu.
+- **F6** or **Ctrl+6**: toggle Dynamic Camera (enabled automatically when the first clone spawns).
+- **Shift+F6**: toggle VODKA's cursor lock.
+- **F10**: open VODKA's in-game settings (graphics, controls, vehicle auto-centering).
+- **Pause (`Esc` / `P` / `Start` / `Options`)**: only **P1** (on P1's assigned device) and **Keyboard** (`Esc` or `P`, regardless of which player owns the keyboard) can pause the game. P2–P4 controllers cannot trigger pause.
+- VODKA's custom first-person FOV override is automatically inactive while 4PlayersCoop is loaded.
 
 ## Mod Menu
 
 | Action | Keyboard | Xbox | PlayStation |
 | --- | --- | --- | --- |
-| Open or close | F8 | RB + D-pad Left or click both sticks | R1 + D-pad Left or L3 + R3 |
+| Open or close | F8 | RB + D-pad Left or L3 + R3 | R1 + D-pad Left or L3 + R3 |
 | Move up or down | Up / Down arrows | D-pad | D-pad |
 | Select or change a setting | Enter | A | Cross |
 | Back or close at root | Backspace | B | Circle |
-| Browse highlighted NPCs in the appearance picker | Left / Right arrows | D-pad Left / Right | D-pad Left / Right |
+| Browse highlighted NPCs (Beta picker) | Left / Right arrows | D-pad Left / Right | D-pad Left / Right |
 
-Movement stays live while the COOP menu is open. Use the arrow keys or D-pad for navigation and WASD or the left stick for movement. Close the menu to restore buttons shared with navigation. **Testing** can temporarily transfer P1's controls.
+Movement stays live while the Co-op menu is open. Use the arrow keys or D-pad for navigation and WASD or the left stick for movement. Close the menu to restore buttons shared with navigation. **Testing** can temporarily transfer P1's controls.
 
 ## Device assignments
 
-1. Connect controllers and launch with `Play-Coop.cmd`. In Story Mode, choose **P1 → Device**. **Automatic** can use an available controller or the keyboard.
-2. Choose **P2 → Create P2**, then **P2 → Device**. Repeat for P3 and P4 as needed. Choose a specific device for predictable seating.
-3. For example, give P1 a controller first, then assign the keyboard and mouse to P2. They form one input device. P1 can use the keyboard even with a controller selected until a clone takes it.
-4. To free a clone's device, select **Unassigned** or choose another device. **Automatic** lets the mod pick one. Reconnect a disconnected controller or reassign its slot.
+1. Connect controllers (Xbox / XInput and/or native USB/Bluetooth DualShock 4 / DualSense) and launch with `Play-Coop.cmd`. Avoid exposing a virtual Xbox copy of the same PlayStation controller alongside native HID.
+2. In Story Mode, open **F8 → P1 → Device** to pick P1's device (for example, `Controller 1` or `Keyboard`). **Automatic** picks an available controller or falls back to the keyboard.
+3. Open **P2 → Create P2**, then **P2 → Device**. Repeat for P3 and P4 as needed. Choose explicit devices for predictable seating (for example, with one DualShock 4 and a keyboard, assign `Keyboard` to P1 and `Controller 1` to P2, or vice versa).
+4. To free a clone's device, select **Unassigned** or choose another device. **Automatic** lets the mod pick an unassigned device. Live controllers keep their logical slot even if another controller disconnects.
 
-Assignments are saved in `profile/data/coop-input.cfg`. A pending creation or revivable body can reserve a device. Wait for removal to finish or select **Retry removal** when offered. If a slot says **Waiting for task**, let the original request finish. **Restart required** means that slot cannot safely retry in this session.
+Assignments are saved to `coop-input.cfg` inside your VODKA `data` directory. A pending creation or revivable body can reserve a device. Wait for removal to finish or select **Retry removal** when offered. If a slot says **Waiting for task**, let the original request finish. **Restart required** means that slot cannot safely retry in this session.
 
 ## P1 Native Controls
 
-With the standard camera, use the game prompts and LARP bindings. These are common defaults for the host's keyboard and mouse layout. Custom host mappings and in-game context can change them.
+With the standard camera, P1 uses the game prompts and VODKA's `bindings.ini` layout (editable live via `F10 → Controls`). These are the common defaults:
 
 | Action | Keyboard and mouse | Xbox | PlayStation |
 | --- | --- | --- | --- |
@@ -43,10 +46,11 @@ With the standard camera, use the game prompts and LARP bindings. These are comm
 | Weapon wheel / reload | Tab / R | LB / B | L1 / Circle |
 | Cover / interact | Q / E | RB / D-pad Right | R1 / D-pad Right |
 | Enter or exit vehicle | F | Y | Triangle |
+| Pause game | Esc or P | Start / Menu | Options |
 
 ## P1 Dynamic Camera Controls
 
-Toggle **Dynamic camera** in the menu or press **Ctrl+6** when available. On foot, with a supported weapon, P1 gains co-op auto-aim. Movement stays on W A S D or the left stick. Binoculars and vehicle controls retain their native behavior.
+Toggle **Dynamic camera** in the menu or press **F6** / **Ctrl+6**. On foot, with a supported weapon, P1 gains co-op auto-aim. Movement stays on W A S D or the left stick. Binoculars and vehicle controls retain their native behavior.
 
 | Action | Keyboard and mouse | Xbox | PlayStation |
 | --- | --- | --- | --- |
@@ -66,21 +70,22 @@ Toggle **Dynamic camera** in the menu or press **Ctrl+6** when available. On foo
 | Cycle weapon | Tab |
 | Interact with a nearby pickup | E outside aim, with pickups enabled |
 | Break free during a close attack | Space or E |
-| Enter or exit a vehicle | F |
+| Enter, carjack NPC, or exit vehicle | F |
+| Pause game (host fallback) | Esc or P |
 
 ## P2–P4 Controller
 
 | Action | Xbox | PlayStation |
 | --- | --- | --- |
 | Move / adjust pace | Left stick | Left stick |
-| Sprint while moving | A or click left stick | Cross or L3 |
+| Sprint while moving | A or L3 | Cross or L3 |
 | Jump | X | Square |
 | Aim / fire | LT / RT | L2 / R2 |
 | Switch targets while aiming | Flick right stick | Flick right stick |
 | Cycle weapon | LB | L1 |
 | Interact / pick up | B | Circle |
 | Break free during a close attack | X or B | Square or Circle |
-| Enter or exit a vehicle | Y | Triangle |
+| Enter, carjack NPC, or exit vehicle | Y | Triangle |
 
 ### Auto-aim and Q/E
 
@@ -92,11 +97,15 @@ P2–P4 can switch on foot or as passengers with either camera. During a close a
 
 ## Vehicles
 
-**P1** follows the game's driving prompts. Near a teammate's car, use F, Y or Triangle to take a free passenger seat. Use the left stick to steer and RT / R2 to accelerate or LT / L2 to brake. With LARP keyboard driving enabled, use A / D to steer, W / S for the pedals and Space for the handbrake during normal driving.
-
-For P2–P4, approach a vehicle and press F, Y or Triangle. Seat availability determines whether you drive or ride. Press the same button to exit.
-
-From the front passenger seat, if the driver seat is empty, press your accelerate control (`W` on keyboard without `Ctrl`, or `RT` / `R2` on gamepad without aiming) to move across to the wheel.
+- **Entering & NPC carjacking**:
+  - **P1** follows the game's native driving prompts. Near an ally-driven car, press `F`, `Y` or `Triangle` to enter a free passenger seat without displacing your teammate.
+  - **P2–P4** press `F`, `Y` or `Triangle` near a vehicle. If the car is empty or driven by an **NPC**, P2–P4 take the driver seat (pulling the NPC driver out just like P1). If **P1 or another teammate** is driving or boarding the driver seat, P2–P4 take a free passenger seat.
+- **Seat hold & voluntary wheel shuffle**:
+  - When the driver exits a vehicle, passengers stay seated in their own seat instead of automatically taking over the wheel.
+  - From the **front passenger seat**, if the driver seat is empty, press your accelerate control (`W` on keyboard without `Ctrl`, or `RT` / `R2` on gamepad without aiming) to move across to the wheel.
+- **Driver camera control**:
+  - Whoever is driving the vehicle (P1, P2, P3 or P4) controls the vehicle camera (`Right Stick` / `R3` on controller, or `Mouse` / `C` on keyboard/mouse).
+  - If P1 is a passenger and holds aim (`LT`/`L2`/`RMB`) to shoot out the window, P1 temporarily regains aim camera control until releasing aim.
 
 | P2–P4 driver action | Keyboard | Xbox | PlayStation |
 | --- | --- | --- | --- |
@@ -105,16 +114,17 @@ From the front passenger seat, if the driver seat is empty, press your accelerat
 | Brake, then reverse at low speed | S | LT | L2 |
 | Handbrake | Space | A or RB | Cross or R1 |
 | Strong acceleration on a straight | W with Left Shift | Press RT fully | Press R2 fully |
+| Move vehicle camera / look behind | Mouse / C | Right stick / R3 | Right stick / R3 |
 
 As a passenger, use your normal aim, fire, target switching and weapon cycling inputs. Drivers use the triggers for pedals.
 
 ## Testing
 
-With a working co-op host, assign P1 a device and create at least one teammate. Open **Testing** and select **Control P2** (or another active player) or **Cycle next character**. Use the D-pad to navigate while the left stick moves the selected player. Select **Control P1** to return. This temporary handoff leaves saved assignments intact.
+With the co-op host active, assign P1 a device and create at least one teammate. Open **Testing** and select **Control P2** (or another active player) or **Cycle next character**. Use the D-pad to navigate while the left stick moves the selected player. Select **Control P1** to return. This temporary handoff leaves saved assignments intact.
 
 ## Fallback shortcuts
 
-**F8** and **Ctrl+6** are normal shortcuts. The following Ctrl combinations are enabled only when the menu system is unavailable. Simply closing the menu does not enable them.
+**F8**, **F6**, and **Ctrl+6** are normal shortcuts. The following Ctrl combinations are enabled only when the menu system is unavailable. Simply closing the menu does not enable them.
 
 | Shortcut | Action |
 | --- | --- |
@@ -123,8 +133,8 @@ With a working co-op host, assign P1 a device and create at least one teammate. 
 | Ctrl+2 | Reunite the team |
 | Ctrl+3 | Retry a failed removal, otherwise remove the highest-numbered active clone |
 | Ctrl+7 / 8 / 9 | Cycle and save an available device for active P2 / P3 / P4 respectively, outside demo mode |
-| Ctrl+Q / E / R | Request experimental NPC appearance borrowing for P2 / P3 / P4 respectively, on foot |
+| Ctrl+Q / E / R | Request experimental NPC appearance borrowing (Beta) for P2 / P3 / P4 respectively, on foot |
 
 ## Known limitations
 
-The clones implement a subset of native actions. Host remapping for P1 does not redefine the plugin's clone shortcuts. Device assignment and live Testing depend on the co-op input host. If **Dynamic camera unavailable** appears, P1 retains native controls. See [known issues](README.md#known-issues--limitations) for gameplay and compatibility limits.
+Clones implement a focused subset of native actions. Host remapping for P1 does not redefine the plugin's clone shortcuts. Device assignment, driver camera routing, pause isolation and live Testing depend on `vodka-coop.exe`. If **Dynamic camera unavailable** appears, P1 retains native controls. See [known issues](README.md#known-issues--limitations) for gameplay and compatibility limits.

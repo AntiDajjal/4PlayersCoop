@@ -12,7 +12,7 @@ from stage import stage, fingerprint, BUILD_FILES
 from bundles import package, COMMON
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = '0aeab8ce1b8b0672112f3f5a995198ad37cec3d0'
+BASE = '04fd01d7a0843f5b096b6da3a7855ae5457ade60'
 
 
 def git(*args):
@@ -30,9 +30,9 @@ def main():
     if args.final_commit:
         if head != args.final_commit or head == BASE or git('status', '--porcelain'):
             parser.error('Final packaging requires the exact clean integrated HEAD')
-        label = 'v1.1.0'
+        label = 'v2.0.0'
     else:
-        label = 'v1.1.0-validation'
+        label = 'v2.0.0-validation'
     files = {}
     for name in COMMON + BUILD_FILES + ['scripts/package-release.py', 'scripts/bundles.py']:
         if args.final_commit:
@@ -40,7 +40,7 @@ def main():
         else:
             files[name] = (ROOT / name).read_bytes()
     if args.final_commit and any(name in git('ls-files').decode().splitlines() for name in
-                                 ('larp-coop.exe', 'bin/larp-coop.exe', *list(OUTPUTS)[1:])):
+                                 ('vodka-coop.exe', 'larp-coop.exe', 'bin/larp-coop.exe', *list(OUTPUTS)[1:])):
         parser.error('Remove tracked release binaries')
     work = args.work.resolve()
     drive = next(letter + ':' for letter in reversed(string.ascii_uppercase[3:])

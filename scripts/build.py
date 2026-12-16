@@ -10,8 +10,9 @@ from hashlib import sha256
 RUST = '+1.98.1'
 TARGET = 'x86_64-pc-windows-msvc'
 SDK = '10.0.22621.0'
+HOST_BUILD = '4playerscoop-v2.0.0'
 OUTPUTS = {
-    'bin/larp-coop.exe': f'rust/{TARGET}/release/larp.exe',
+    'vodka-coop.exe': f'rust/{TARGET}/release/vodka.exe',
     'runtime/shvi/shvi_core.dll': 'core/Release/shvi_core.dll',
     'runtime/shvi/plugins/story_probe.asi': 'plugin/Release/story_probe.asi',
 }
@@ -27,7 +28,13 @@ def compile_all(root):
         raise SystemExit('Use a new build directory')
     os.environ['CARGO_HOME'] = str(root / 'empty-home')
     os.environ['CARGO_TARGET_DIR'] = str(root / 'rust')
-    os.environ['CARGO_ENCODED_RUSTFLAGS'] = '--remap-path-prefix=' + str(root) + '=/build/4playerscoop/'
+    os.environ['CARGO_ENCODED_RUSTFLAGS'] = (
+        '--remap-path-prefix=' + str(root) + '=/build/4playerscoop/\x1f-C\x1ftarget-cpu=x86-64-v3'
+    )
+    os.environ['CARGO_PROFILE_RELEASE_LTO'] = 'fat'
+    os.environ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'] = '1'
+    os.environ['VODKA_BUILD_ID'] = HOST_BUILD
+    os.environ.pop('RUSTFLAGS', None)
     os.environ['DXC'] = str(Path(os.environ['WindowsSdkDir']) / 'bin' / SDK / 'x64/dxc.exe')
     tools = {}
     if os.environ['WindowsSDKVersion'].strip('\\') != SDK:
@@ -64,8 +71,18 @@ def compile_all(root):
                 case.get('status') != 'run' or case.find('skipped') is not None for case in cases):
             raise ValueError(f'Incomplete test run: {report}')
 
+    run('cargo', RUST, 'test', '--frozen', '-p', 'larp-hle', '--lib', 'gameinput::',
+        cwd=src / 'vodka')
+    run('cargo', RUST, 'test', '--frozen', '-p', 'larp', '--lib', 'first_person_fov::',
+        cwd=src / 'vodka')
     run('cargo', RUST, 'build', '--frozen', '--release', '-p', 'larp', '--target', TARGET,
-        cwd=src / 'larp')
+        cwd=src / 'vodka')
+    host_bin = (root / OUTPUTS['vodka-coop.exe']).read_bytes()
+    if f'VODKA-BUILD-ID:{HOST_BUILD};'.encode() not in host_bin or b'VODKA-CPU:x86-64-v3;' not in host_bin:
+        raise ValueError('VODKA host binary missing expected build or CPU markers')
+    core_bin = (root / OUTPUTS['runtime/shvi/shvi_core.dll']).read_bytes()
+    if b'coop perf:' not in core_bin:
+        raise ValueError('SHVI core binary missing idle overlay patch marker')
 
 
 if __name__ == '__main__':
