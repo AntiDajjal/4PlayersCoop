@@ -6,13 +6,29 @@ Experience GTA VI Story Mode with up to three friends through shared-screen coop
 
 > **Using LarpCity 1.2.4?** `v2.0.0` targets **VODKA v0.7.3** (the successor to LARP) and is **not compatible with LARP v1.2.4**. If you still play on LarpCity 1.2.4, use [4PlayersCoop v1.1.0](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.1.0).
 
-[Installation](#clean-installation) · [Upgrading from v1.1.0](#upgrading-from-v110-larpcity-124) · [Full controls](CONTROLS.md) · [Changelog](CHANGELOG.md) · [Support](#support-and-bug-reports)
+[Screenshots & video](#screenshots--gameplay-video) · [Installation](#clean-installation) · [Upgrading from v1.1.0](#upgrading-from-v110-larpcity-124) · [Full controls](CONTROLS.md) · [Changelog](CHANGELOG.md) · [Support](#support-and-bug-reports)
 
 ![Shared-screen co-op in GTA VI Story Mode](docs/GTAVI-Coop-Image1.jpg)
 
-[More gameplay](docs/GTAVI-Coop-Image2.jpg) · [Mod Menu](docs/GTAVI-Coop-Image3.jpg) · [v1.0.0 gameplay demo on YouTube](https://www.youtube.com/watch?v=LuQS2LR_EJQ)
-
 Version 2.0.0 migrates 4PlayersCoop to **VODKA v0.7.3** with native PlayStation HID + XInput multi-controller routing, idle overlay optimization, Story Character skin swapping, improved NPC appearance borrowing (**Beta**), driver-owned vehicle camera control, P2–P4 NPC carjacking, passenger seat hold with voluntary wheel shuffle, and isolated pause controls. See the [changelog](CHANGELOG.md) for the full list of changes.
+
+## Screenshots & Gameplay Video
+
+| Story Characters & NPC Skins (Beta) | In-Game Co-op Menu & Health/Ammo HUD |
+| :---: | :---: |
+| ![Four players with custom Story Character and NPC skins](docs/GTAVI-Coop-Image4.jpg) | ![4PlayersCoop menu with four active players and health/ammo HUD](docs/GTAVI-Coop-Image5.jpg) |
+
+| Dynamic Camera & Co-op Auto-Aim | Beach Co-op & Classic Menu View |
+| :---: | :---: |
+| ![Dynamic camera with P2 auto-aim reticle and side HUD](docs/GTAVI-Coop-Image6.jpg) | ![Four players on the beach in co-op](docs/GTAVI-Coop-Image2.jpg) |
+
+[Close-up of the main Co-op Menu](docs/GTAVI-Coop-Image3.jpg)
+
+### Gameplay Demo Video (v1.0.0)
+
+[![Watch 4PlayersCoop v1.0.0 gameplay demo on YouTube](https://img.youtube.com/vi/LuQS2LR_EJQ/maxresdefault.jpg)](https://www.youtube.com/watch?v=LuQS2LR_EJQ)
+
+> **Note:** This video showcases the **first release (`v1.0.0`)**. The mod has since been updated through **v2.0.0** with major additions including **VODKA v0.7.3** migration, native PlayStation HID controllers, Story Character & NPC (Beta) skin swapping, driver-owned vehicle camera control, P2–P4 NPC carjacking, passenger seat hold with voluntary wheel shuffle, isolated pause controls, overhead and side Health & Ammo HUD, Friendly Fire, infinite ammo, and teammate revival.
 
 ## Features
 
@@ -94,6 +110,7 @@ The menu saves these preferences to `runtime/shvi/coop.ini`. Close the game befo
 | Select / back in menu | Enter / Backspace | A / B or Cross / Circle |
 | Move | W A S D | Left stick |
 | Aim / fire | Right / left mouse button | LT / RT or L2 / R2 |
+| Cycle weapon (P2–P4) | Tab | LB / L1 |
 | Switch targets while aiming | Q / E | Flick right stick |
 | Enter, carjack NPC, or exit vehicle | F | Y / Triangle |
 | Move passenger to empty driver seat | W (from front passenger seat) | RT / R2 (from front passenger seat) |
