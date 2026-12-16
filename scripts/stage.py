@@ -6,11 +6,14 @@ from build import compile_all, OUTPUTS
 from prepare import prepare
 
 BUILD_FILES = """scripts/build.py scripts/prepare.py scripts/stage.py scripts/upstream.json
-patches/larp-v1.2.4-coop.patch patches/scripthook-vi-coop.patch patches/minhook-coop.patch
+patches/vodka-v0.7.3-coop.patch patches/scripthook-vi-coop.patch patches/shvi-idle-overlay.patch
+patches/minhook-coop.patch
 probe/CMakeLists.txt probe/coop_camera_core.cmake probe/coop_camera_bridge.inl
 probe/coop_camera_view.h probe/coop_spawn_bridge.inl probe/coop_menu.h probe/coop_health.h
 probe/coop_input_bridge.cpp probe/coop_input_bridge.h probe/story_probe.cpp
 probe/build/bridge_regression.cpp probe/build/coop_regression.cpp""".split()
+
+REVIEWED_DEPS_FINGERPRINT = '1edd0b10659aa5f4513d985fa2b7c673acc181c4388b080ebafcec2526bb74b4'
 
 
 def digest(path):
@@ -21,7 +24,7 @@ def inventory(root):
     files = BUILD_FILES + ['.cargo/config.toml']
     for p in (root / 'source').rglob('*'):
         name = p.relative_to(root).as_posix()
-        if name.startswith('source/larp/target/'):
+        if name.startswith('source/vodka/target/'):
             continue  # Generated DXIL shader cache
         if p.is_symlink():
             raise ValueError(name)
@@ -43,8 +46,9 @@ def stage(root, cache, read):
     inputs = inventory(root)
     # Aggregate lock includes every path and byte, including crates and their Cargo checksums.
     dependencies = {k: v for k, v in inputs.items() if k.startswith('source/')}
-    if fingerprint(dependencies) != '4cbcc14724303342a99513d8d374792d89b6bc397d27daa857d0f49dccc76603':
-        raise ValueError('Prepared tree differs from reviewed inventory')
+    actual = fingerprint(dependencies)
+    if REVIEWED_DEPS_FINGERPRINT == 'PENDING_AUDIT' or actual != REVIEWED_DEPS_FINGERPRINT:
+        raise ValueError(f'Prepared tree differs from reviewed inventory (actual={actual})')
     (root / 'inputs.json').write_text(json.dumps(inputs, indent=2))
     compile_all(root)
     if inventory(root) != inputs:

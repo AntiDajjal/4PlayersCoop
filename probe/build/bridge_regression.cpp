@@ -29,11 +29,15 @@ bool test_input_page() {
     const bool testing = page[2] == 2;
     bridge.SetRoute(coop_input::Route::Keyboard);
     const bool restored = page[2] == 1;
+    bridge.SetCameraRoute(coop_input::Route::Controller1);
+    const bool wroteCam = page[22] == 3;
+    bridge.SetCameraRoute(coop_input::Route::Legacy);
+    const bool clearedCam = page[22] == 0;
     page[3] = 1;
     page[4] = 4;
     bridge.Read(snapshot);
     const bool ignoredPartialFrame = snapshot.connected == 1;
     VirtualFree(page, 0, MEM_RELEASE);
     return rejectedEmpty && rejectedUnknownVersion && read && correctFrame && wroteRoute &&
-           keyboardReserved && testing && restored && ignoredPartialFrame;
+           keyboardReserved && testing && restored && wroteCam && clearedCam && ignoredPartialFrame;
 }

@@ -2,6 +2,37 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.0]
+
+> **Compatibility note:** `v2.0.0` migrates 4PlayersCoop from LarpCity 1.2.4 to **VODKA v0.7.3** (`x86-64-v3`). It is not compatible with LARP v1.2.4; LARP users should stay on [v1.1.0](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.1.0).
+
+### Added
+
+- Full migration to **VODKA v0.7.3** (`skuza-oss/vodka` `bd9b7c28`) with an `x86-64-v3` fat-LTO co-op host (`vodka-coop.exe`) and updated `Play-Coop.cmd` / `scripts/launch-coop.ps1` supporting both portable and installed VODKA configurations (`launcher-config.json`).
+- Simultaneous **XInput + native PlayStation HID** (DualShock 4 / DualSense) controller routing with stable slot retention across reconnects and isolated motor targets.
+- **Idle overlay optimization** (`shvi-idle-overlay.patch`) for ScriptHook VI core, skipping unnecessary DX12 overlay passes when nothing is drawn.
+- **Driver-owned vehicle camera control**: whichever player (P1–P4) drives the vehicle moves the vehicle camera (`Right Stick` / `R3` or `Mouse` / `C`), while P1 retains aim camera control when free-aiming from a passenger seat.
+- **Pause isolation**: only P1 (on P1's assigned device) and Keyboard (`Esc` / `P`, even when assigned to another player) can open the pause menu; P2–P4 controllers cannot pause the game.
+- **Passenger seat hold & voluntary wheel shuffle**: passengers remain in their seat when the driver exits and can move voluntarily to a vacant driver seat from the front passenger seat by pressing accelerate (`W` or `RT`/`R2`).
+- **P2–P4 NPC carjacking**: boarding a vehicle driven by an NPC targets the driver seat and pulls the NPC out just like P1, while ally-driven or ally-reserved vehicles always place teammates in free passenger seats.
+- **Story Characters skin swapping**: direct 64-bit ModelKey spawning for Jason and Lucia (with accurate protagonist default labels and in-place spawning) plus async PersChar + ModelKey fallback for unlocked story characters.
+- `F6` shortcut for Dynamic Camera (`Shift+F6` preserves VODKA's cursor lock) and live movement while the Co-op Menu is open.
+- Automated Rust unit tests (`gameinput::`, `first_person_fov::`) integrated into the release build alongside all CTest suites (`shvi_tests`, `trainer_logic`, `overlay_warp_*`, `coop_regression`).
+
+### Changed
+
+- Clones now spawn directly in formation during creation instead of teleporting after spawn, avoiding a game-thread stall on VODKA.
+- VODKA's custom first-person FOV scene hook is reserved for ScriptHook VI in co-op mode so Dynamic Camera installs cleanly on startup.
+- Paired Windows x64 and Corresponding Source packaging (`scripts/upstream.json`, `prepare.py`, `stage.py`, `build.py`, `bundles.py`, `package-release.py`) now targets VODKA v0.7.3 with consolidated patches, vendored Rust dependencies, and updated third-party notices (`VODKA`, `libdeflate`, `Opus`).
+
+### Fixed
+
+- Fixed a VODKA deadlock/crash when borrowing an NPC's appearance (`Change appearance (NPC) [Beta]`) by skipping the blocking task-teardown path in `SET_ENTITY_COORDS_NO_OFFSET` (`keepTasks=true`) and transforming the clone in-place at its own position.
+- Fixed the NPC appearance picker (`Beta`) missing nearby NPCs past ped pool index 128, double-confirming on controller open, or dropping fast keyboard taps, and increased scan radius to 35 m.
+- Fixed inverted Jason/Lucia model-key constants so Story Characters labels and spawns match the active protagonist.
+- Fixed P1 displacing a clone driver or taking over the wheel automatically when a clone driver exits a shared vehicle.
+- Fixed P2–P4 boarding NPC-driven vehicles as passengers instead of carjacking the NPC driver.
+
 ## [1.1.0]
 
 ### Added

@@ -15,9 +15,10 @@ struct Page {
         std::atomic<std::uint64_t> buttonsAndSticks;
         std::atomic<std::uint32_t> look;
     } pads[4];
+    std::atomic<std::uint32_t> cameraRoute;
 };
 
-static_assert(sizeof(Page) == 88 && offsetof(Page, pads) == 24);
+static_assert(sizeof(Page) == 96 && offsetof(Page, pads) == 24 && offsetof(Page, cameraRoute) == 88);
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 
@@ -57,6 +58,10 @@ bool Bridge::Read(Snapshot& snapshot) {
 
 void Bridge::SetRoute(Route route) const {
     if (page_) static_cast<Page*>(page_)->route.store(static_cast<std::uint32_t>(route), std::memory_order_release);
+}
+
+void Bridge::SetCameraRoute(Route route) const {
+    if (page_) static_cast<Page*>(page_)->cameraRoute.store(static_cast<std::uint32_t>(route), std::memory_order_release);
 }
 
 std::filesystem::path PreferencesPath() {

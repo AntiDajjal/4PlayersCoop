@@ -1,5 +1,5 @@
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\launch-coop.ps1" -SeriesS %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\launch-coop.ps1" %*
 set "coop_exit=%errorlevel%"
 pause
 exit /b %coop_exit%

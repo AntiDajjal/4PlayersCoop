@@ -13,7 +13,8 @@ scripts/launch-coop.ps1 runtime/shvi/coop.ini runtime/shvi/natives/1794606036.js
 docs/GTAVI-Coop-Image1.jpg docs/GTAVI-Coop-Image2.jpg docs/GTAVI-Coop-Image3.jpg""".split()
 COMMON += ['licenses/' + name for name in """
 D3D12MA-MIT.txt D3D12MA-NOTICES.txt Dear-ImGui-MIT.txt Dear-ImGui-stb-NOTICES.txt
-LARP-GPL-3.0.txt MinHook-BSD-2-Clause.txt NIS-MIT.txt NativeDB-CC-BY-4.0.txt NativeDB-README.md
+LARP-GPL-3.0.txt VODKA-GPL-3.0.txt libdeflate-1.27-MIT.txt Opus-1.5.2-BSD-3-Clause.txt
+MinHook-BSD-2-Clause.txt NIS-MIT.txt NativeDB-CC-BY-4.0.txt NativeDB-README.md
 ProggyClean-MIT.txt ProggyForever-MIT.txt Rust-1.98.1-COPYRIGHT-library.html
 ScriptHook-VI-GPL-3.0.txt Zycore-MIT.txt Zydis-MIT.txt""".split()]
 SUPPLEMENTS = {
@@ -25,7 +26,7 @@ PREFIXES = ('LICENSE', 'LICENCE', 'NOTICE', 'COPYRIGHT', 'COPYING', 'UNLICENSE')
 
 
 def notices(root, files, inputs):
-    packages = tomllib.loads((root / 'source/larp/Cargo.lock').read_text('utf8'))['package']
+    packages = tomllib.loads((root / 'source/vodka/Cargo.lock').read_text('utf8'))['package']
     result = {}
     index = ['# Locked Rust sources (including optional and build dependencies)', '',
              '| Crate | Terms | SHA-256 of crate |', '| --- | --- | --- |']
