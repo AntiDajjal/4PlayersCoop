@@ -73,7 +73,7 @@ def compile_all(root):
 
     run('cargo', RUST, 'test', '--frozen', '-p', 'larp-hle', '--lib', 'gameinput::',
         cwd=src / 'vodka')
-    run('cargo', RUST, 'test', '--frozen', '-p', 'larp', '--lib', 'first_person_fov::',
+    run('cargo', RUST, 'test', '--frozen', '-p', 'larp', '--bin', 'vodka', 'first_person_fov::',
         cwd=src / 'vodka')
     run('cargo', RUST, 'build', '--frozen', '--release', '-p', 'larp', '--target', TARGET,
         cwd=src / 'vodka')

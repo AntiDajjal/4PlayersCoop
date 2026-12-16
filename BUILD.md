@@ -69,7 +69,7 @@ try {
     if ($LASTEXITCODE) { throw 'Core, trainer or WARP failed' }
     cargo +1.98.1 test --frozen -p larp-hle --lib gameinput:: --manifest-path "$drive/source/vodka/Cargo.toml"
     if ($LASTEXITCODE) { throw 'Host gameinput tests failed' }
-    cargo +1.98.1 test --frozen -p larp --lib first_person_fov:: --manifest-path "$drive/source/vodka/Cargo.toml"
+    cargo +1.98.1 test --frozen -p larp --bin vodka first_person_fov:: --manifest-path "$drive/source/vodka/Cargo.toml"
     if ($LASTEXITCODE) { throw 'Host camera reservation tests failed' }
 } finally { subst.exe $drive /d }
 ~~~
