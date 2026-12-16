@@ -1,6 +1,8 @@
-# VODKA 0.7.3 local two-controller check
+# VODKA 0.7.3 local migration log (historical)
 
-This is a local Windows x64 experiment based on 4PlayersCoop v1.1.0.
+> **Historical note:** This file records the pre-v2.0.0 local VODKA v0.7.3 port and validation checks using `scripts/build-vodka.py`. For the official **v2.0.0** player setup, build pipeline, and release changes, see [README.md](../README.md), [BUILD.md](../BUILD.md), and [CHANGELOG.md](../CHANGELOG.md).
+
+This local Windows x64 lab workflow started from 4PlayersCoop v1.1.0.
 Use an independent portable test installation with its own data, cache, bindings
 and launcher configuration. The game directory still points at the installed title.
 Keep the normal VODKA launcher closed while running COOP.
@@ -17,8 +19,8 @@ and probe/build/vodka-core and refuses to overwrite an existing build.
 python -B scripts/build-vodka.py <vodka-repo> <official-v1.1.0-Windows-x64.zip> <portable-test-folder>
 ~~~
 
-The script exports VODKA bd9b7c28d36625fc541f960445a4099ea6f001ff from Git.
-It reuses the run hook, SHVI host and input page from the LARP patch.
+The script exports VODKA bd9b7c28d36625fc541f960445a4099ea6f001ff from Git
+and applies the consolidated `patches/vodka-v0.7.3-coop.patch`.
 The VODKA patch registers the hook, reserves F8, publishes independent physical
 samples before merging, routes P1's input and motor target, and suppresses
 keyboard/mouse emulation when the plugin requests a pad or mute. The portable
@@ -27,7 +29,7 @@ Use the physical DualShock 4 directly. Avoid exposing its virtual Xbox copy
 at the same time. Live devices retain their slots while another disconnects.
 The NativeDB and initial INI come from the Windows ZIP. The VODKA recipe
 adds patches/shvi-idle-overlay.patch to the published SHVI source and builds
-the DLL locally. It also builds the ASI from this worktree and runs coop_regression. The LARP recipe is unchanged. The INI is
+the DLL locally. It also builds the ASI from this worktree and runs coop_regression. The INI is
 editable. Component hashes and patch origins are in coop-runtime/local.json.
 
 ## P1 frame time comparison
@@ -156,7 +158,7 @@ Check that P1 remains a passenger and P2 keeps control continuously.
 Exit and repeat with P3 already in another passenger seat. Check that P2
 can still leave voluntarily. Record the time of any interruption or refusal.
 Look in the session SHVI log for "P1 passenger task requested" followed
-by a seating or cancellation message. In-game and LARP retests remain open.
+by a seating or cancellation message. (Historical note: passenger seat hold and voluntary shuffle were later verified in-game on VODKA v0.7.3 for v2.0.0; LARP v1.2.4 remains on v1.1.0.)
 
 ## Passenger fallback retest (coop-passenger-v3 / passenger-fallback)
 

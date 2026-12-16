@@ -18,7 +18,7 @@ $provenancePath = Join-Path $root 'PROVENANCE.json'
 if (-not (Test-Path -LiteralPath $provenancePath -PathType Leaf)) {
     throw "Missing PROVENANCE.json in $root. Extract the complete 4PlayersCoop Windows ZIP into your VODKA v0.7.3 folder."
 }
-$provenance = Get-Content -Raw -LiteralPath $provenancePath | ConvertFrom-Json
+$provenance = Get-Content -Raw -Encoding UTF8 -LiteralPath $provenancePath | ConvertFrom-Json
 if ($provenance.abi -ne '1.8') { throw 'Expected co-op ABI 1.8' }
 
 $components = @{
@@ -40,17 +40,18 @@ foreach ($name in $components.Keys) {
 }
 
 # Locate VODKA's launcher-config.json (portable install beside vodka.exe first, then standard AppData install).
+$vodkaAppData = if ($env:APPDATA) { Join-Path $env:APPDATA 'app.skuza.vodka' } else { $root }
 $configPath = $null
 foreach ($candidate in @(
     (Join-Path $root 'launcher-config.json'),
-    (Join-Path $env:APPDATA 'app.skuza.vodka\launcher-config.json')
+    (Join-Path $vodkaAppData 'launcher-config.json')
 )) {
     if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
         $configPath = $candidate
         break
     }
 }
-$config = if ($configPath) { Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json } else { $null }
+$config = if ($configPath) { Get-Content -Raw -Encoding UTF8 -LiteralPath $configPath | ConvertFrom-Json } else { $null }
 
 $resolvedGameDir = $GameDir
 if (-not $resolvedGameDir -and $config -and $config.paths -and $config.paths.gameDir) {
@@ -59,7 +60,7 @@ if (-not $resolvedGameDir -and $config -and $config.paths -and $config.paths.gam
 if (-not $resolvedGameDir) {
     $gameFile = Join-Path $root 'game-dir.txt'
     if (Test-Path -LiteralPath $gameFile -PathType Leaf) {
-        $resolvedGameDir = (Get-Content -LiteralPath $gameFile -TotalCount 1).Trim()
+        $resolvedGameDir = (Get-Content -Encoding UTF8 -LiteralPath $gameFile -TotalCount 1).Trim()
     }
 }
 if (-not $resolvedGameDir) {
@@ -81,10 +82,10 @@ try {
 
 $dataDir = if ($config -and $config.paths -and $config.paths.dataDir) { [string]$config.paths.dataDir }
            elseif (Test-Path -LiteralPath (Join-Path $root 'data') -PathType Container) { Join-Path $root 'data' }
-           else { Join-Path $env:LOCALAPPDATA 'larp\data' }
+           else { Join-Path $vodkaAppData 'data' }
 $cacheDir = if ($config -and $config.paths -and $config.paths.cacheDir) { [string]$config.paths.cacheDir }
             elseif (Test-Path -LiteralPath (Join-Path $root 'cache') -PathType Container) { Join-Path $root 'cache' }
-            else { Join-Path $env:LOCALAPPDATA 'larp\cache' }
+            else { Join-Path $vodkaAppData 'cache' }
 $bindingsPath = if ($config -and $config.paths -and $config.paths.bindings) { [string]$config.paths.bindings }
                 else { Join-Path $root 'bindings.ini' }
 $shaderReplaceDir = if ($config -and $config.paths -and $config.paths.shaderReplace) { [string]$config.paths.shaderReplace }
@@ -124,9 +125,20 @@ if ($config -and $config.launch) {
     if ($launch.dlssPreset) { $env:LARP_DLSS_PRESET = [string]$launch.dlssPreset }
     if ($null -ne $launch.ultrawide) { $env:LARP_ULTRAWIDE = if ($launch.ultrawide) { '1' } else { '0' } }
     if ($launch.rt) { $env:LARP_RT = [string]$launch.rt }
-    if ($launch.useMfgUnlocker) {
-        $mfg = Join-Path $root 'mfg\MFGUnlocker.dll'
-        if (Test-Path -LiteralPath $mfg -PathType Leaf) { $env:LARP_MFG_UNLOCKER = $mfg }
+    if ($launch.useMfgUnlocker -and $env:LARP_STREAMLINE_DIR) {
+        $mfgCandidates = @()
+        if ($launch.mfgUnlocker) {
+            $mfgCandidates += [string]$launch.mfgUnlocker
+        } else {
+            $mfgCandidates += (Join-Path $root 'mfg\MFGUnlocker.dll')
+            $mfgCandidates += (Join-Path $resolvedGameDir 'bin\mfg\MFGUnlocker.dll')
+        }
+        foreach ($mfg in $mfgCandidates) {
+            if ($mfg -and (Test-Path -LiteralPath $mfg -PathType Leaf)) {
+                $env:LARP_MFG_UNLOCKER = $mfg
+                break
+            }
+        }
     }
 }
 
