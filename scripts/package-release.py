@@ -30,9 +30,9 @@ def main():
     if args.final_commit:
         if head != args.final_commit or head == BASE or git('status', '--porcelain'):
             parser.error('Final packaging requires the exact clean integrated HEAD')
-        label = 'v2.0.0'
+        label = 'v2.0.1'
     else:
-        label = 'v2.0.0-validation'
+        label = 'v2.0.1-validation'
     files = {}
     for name in COMMON + BUILD_FILES + ['scripts/package-release.py', 'scripts/bundles.py']:
         if args.final_commit:

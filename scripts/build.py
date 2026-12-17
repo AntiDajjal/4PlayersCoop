@@ -10,7 +10,7 @@ from hashlib import sha256
 RUST = '+1.98.1'
 TARGET = 'x86_64-pc-windows-msvc'
 SDK = '10.0.22621.0'
-HOST_BUILD = '4playerscoop-v2.0.0'
+HOST_BUILD = '4playerscoop-v2.0.1'
 OUTPUTS = {
     'vodka-coop.exe': f'rust/{TARGET}/release/vodka.exe',
     'runtime/shvi/shvi_core.dll': 'core/Release/shvi_core.dll',
