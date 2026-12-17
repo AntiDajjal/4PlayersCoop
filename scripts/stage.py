@@ -13,7 +13,7 @@ probe/coop_camera_view.h probe/coop_spawn_bridge.inl probe/coop_menu.h probe/coo
 probe/coop_input_bridge.cpp probe/coop_input_bridge.h probe/story_probe.cpp
 probe/build/bridge_regression.cpp probe/build/coop_regression.cpp""".split()
 
-REVIEWED_DEPS_FINGERPRINT = '1edd0b10659aa5f4513d985fa2b7c673acc181c4388b080ebafcec2526bb74b4'
+REVIEWED_DEPS_FINGERPRINT = '5732a27c0b96af40d2dd84b7f387a60b5f44a8fa295cb936880d13038547f912'
 
 
 def digest(path):
