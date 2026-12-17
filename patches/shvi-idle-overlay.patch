@@ -84,7 +84,15 @@
  #include <cstring>
  #include <mutex>
  #include <string>
-@@ -125,6 +126,7 @@
+@@ -77,6 +78,7 @@ struct Chain {
+     // lives as long as the device
+     ID3D12Fence* fence = nullptr;
+     UINT64 fenceLast = 0;
++    UINT64 frameSlot = 0;
+     HANDLE event = nullptr;
+ 
+     // Dear ImGui
+@@ -125,6 +127,7 @@
      bool fallbackGaveUp = false;
      bool disabled = false;
      std::uint64_t frames = 0;
@@ -92,7 +100,45 @@
      std::vector<std::pair<PresentFn, void*>> callbacks;
      bool testPattern = false;
      bool enabled = true;          // SetEnabled: false = pass straight through
-@@ -490,6 +492,7 @@
+@@ -408,7 +411,9 @@ bool Build(Chain& c, const DXGI_SWAP_CHAIN_DESC1& d) {
+     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, d.BufferCount};
+     if (FAILED(c.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&c.rtvHeap)))) return false;
+     c.rtvSize = c.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+-    c.buffers.resize(d.BufferCount);
++    const UINT ringSize = std::max<UINT>(d.BufferCount, 6u);
++    c.buffers.resize(ringSize);
++    c.frameSlot = 0;
+     for (auto& b : c.buffers) {
+         if (FAILED(c.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&b.alloc))))
+             return false;
+@@ -439,15 +444,15 @@ bool Build(Chain& c, const DXGI_SWAP_CHAIN_DESC1& d) {
+     if (composite && (!BuildCompositePipeline(c) || !BuildOffscreen(c))) return false;
+     DXGI_FORMAT rtvFormat = composite ? DXGI_FORMAT_R8G8B8A8_UNORM : d.Format;
+     ImGui::SetCurrentContext(c.imgui);
+-    if (c.backendInit && (c.backendFormat != rtvFormat || c.backendFrames != d.BufferCount)) {
++    if (c.backendInit && (c.backendFormat != rtvFormat || c.backendFrames != ringSize)) {
+         ImGui_ImplDX12_Shutdown();  // the GPU is idle: WaitAll ran before the rebuild
+         c.backendInit = false;
+     }
+     if (!c.backendInit) {
+         ImGui_ImplDX12_InitInfo info;
+         info.Device = c.device;
+         info.CommandQueue = c.queue;
+-        info.NumFramesInFlight = static_cast<int>(d.BufferCount);
++        info.NumFramesInFlight = static_cast<int>(ringSize);
+         info.RTVFormat = rtvFormat;
+         info.DSVFormat = DXGI_FORMAT_UNKNOWN;
+         info.UserData = &c;
+@@ -457,7 +462,7 @@ bool Build(Chain& c, const DXGI_SWAP_CHAIN_DESC1& d) {
+         if (!ImGui_ImplDX12_Init(&info)) return false;
+         c.backendInit = true;
+         c.backendFormat = rtvFormat;
+-        c.backendFrames = d.BufferCount;
++        c.backendFrames = ringSize;
+     }
+     c.built = true;
+     return true;
+@@ -490,6 +495,7 @@
  // Everything the step acquires lives here, outside the SEH frame: after a fault OnPresent
  // still releases the back buffer (a leaked reference would fail the host's ResizeBuffers).
  struct FrameArgs {
@@ -100,7 +146,7 @@
      IDXGISwapChain* sc = nullptr;
      IDXGISwapChain3* sc3 = nullptr;
      ID3D12Resource* bb = nullptr;
-@@ -546,6 +549,15 @@
+@@ -546,6 +552,15 @@
      }
      if (path == FormatPath::Skip) {
          c.width = d.Width, c.height = d.Height, c.format = d.Format;
@@ -116,6 +162,21 @@
          return;
      }
      if (!c.built && !Build(c, d)) {
+@@ -554,11 +569,11 @@
+     }
+ 
+     UINT i = sc3->GetCurrentBackBufferIndex();
+-    if (i >= c.buffers.size()) {
++    if (i >= c.bufferCount || c.buffers.empty()) {
+         return;
+     }
+-    BufferState& b = c.buffers[i];
+-    WaitFence(c, b.fenceValue);  // normally already complete
++    BufferState& b = c.buffers[static_cast<std::size_t>(c.frameSlot++ % c.buffers.size())];
++    WaitFence(c, b.fenceValue);  // 6-slot allocator ring avoids stalling Present on 2-buffer swap chains
+     ID3D12Resource*& bb = a->bb;
+     if (FAILED(sc3->GetBuffer(i, IID_PPV_ARGS(&bb)))) {
+         return;
 @@ -601,7 +613,6 @@
      ImGui::NewFrame();
      ImDrawList* dl = ImGui::GetBackgroundDrawList();

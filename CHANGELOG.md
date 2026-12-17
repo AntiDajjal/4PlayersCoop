@@ -2,6 +2,16 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.1]
+
+### Fixed
+
+- **DX12 overlay FPS drop (`shvi-idle-overlay.patch`)**: decoupled the ScriptHook VI overlay command-allocator ring from the swap-chain buffer count (using a 6-slot ring), eliminating multi-millisecond `WaitFence` GPU stalls on `Present()` when HUD bars and player tags are active (~7–9.5 ms/frame down to ~0.1–0.3 ms/frame).
+- **Dynamic Camera smoothness**: synchronized camera `dt` with `GET_FRAME_TIME()` (with microsecond wall-clock fallback), tightened player tracking while keeping zoom smooth, reset stale camera poses after exiting shared vehicles or large teleports, and replaced the 6-second idle-cam poke with a balanced 20-second pulse that suppresses orbit jitter.
+- **P2–P4 vehicle driving**: switched full-throttle driving to GTA VI's straight full-throttle temp action (`34`, matching P1 top speed without overwriting steering), switched foot braking to `24` (leaving handbrake `6` strictly for handbrake input), converted `SET_VEHICLE_STEER_BIAS` to speed-attenuated radians with rate-limited turn-in and fast centering for both keyboard and controllers, fixed reverse double-steering and 0 ms speed-measurement glitches, and kept stationary/coasting temp actions alive so ambient traffic AI cannot hijack the wheel.
+- **P2–P4 on-foot movement**: added smooth analog walk-speed mapping (`0.25`–`2.0` + `3.0` sprint) with smoothed pace ramping and tighter navmesh lookahead (`4.5 m`) so clones move freely around walls and tight spaces.
+- **Driver camera in Testing mode**: kept driver camera routing aligned with the active Testing device while preserving P1 free-aim camera control from passenger seats.
+
 ## [2.0.0]
 
 > **Compatibility note:** `v2.0.0` migrates 4PlayersCoop from LarpCity 1.2.4 to **VODKA v0.7.3** (`x86-64-v3`). It is not compatible with LARP v1.2.4; LARP users should stay on [v1.1.0](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.1.0).

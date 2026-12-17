@@ -1817,14 +1817,55 @@ void test_exclusive_driver_guard() {
            args[5] == 0u && args[6] == 0u,
            "teleport_ped_safe_exact must use SET_ENTITY_COORDS_NO_OFFSET with keepTasks=true (arg 3) for exact center Z.");
 
-    expect(vehicle_camera_route(false, true, false, InputDevice::Pad1) ==
-               static_cast<coop_input::Route>(static_cast<std::uint32_t>(coop_input::Route::Controller1) + 1) &&
-           vehicle_camera_route(false, true, false, InputDevice::Keyboard) == coop_input::Route::Keyboard &&
-           vehicle_camera_route(false, true, true, InputDevice::Pad1) == coop_input::Route::Legacy &&
-           vehicle_camera_route(false, false, false, InputDevice::Pad1) == coop_input::Route::Legacy &&
-           vehicle_camera_route(true, true, false, InputDevice::Pad1) == coop_input::Route::Legacy &&
-           vehicle_camera_route(false, true, false, InputDevice::None) == coop_input::Route::Legacy,
-           "Driver vehicle camera route must hand camera control to the clone driver unless P1 aims or gameplay is blocked.");
+    for (std::size_t slot = 0; slot < kControllerSlots.size(); ++slot) {
+        const auto route = vehicle_camera_route(true, false, kControllerSlots[slot]);
+        expect(static_cast<std::uint32_t>(route) == static_cast<std::uint32_t>(coop_input::Route::Controller1) + slot,
+               "Vehicle look follows the driver's assigned controller.");
+        for (std::size_t index = 0; index < kMaxClones; ++index) {
+            CloneSlot driver{};
+            driver.slotId = index;
+            driver.device = InputDevice::Keyboard;
+            expect(vehicle_camera_route(true, false, clone_gameplay_device(driver, index + 1, kControllerSlots[slot])) == route &&
+                   vehicle_camera_route(true, false, clone_gameplay_device(driver, 0, kControllerSlots[slot])) == coop_input::Route::Keyboard,
+                   "Testing lends the driver both sticks and restores the original mouse on return.");
+        }
+    }
+    expect(vehicle_camera_route(false, false, InputDevice::Pad1) == coop_input::Route::Legacy &&
+           vehicle_camera_route(true, true, InputDevice::Pad1) == coop_input::Route::Legacy &&
+           vehicle_camera_route(true, false, InputDevice::None) == coop_input::Route::Legacy,
+           "Native look when P1 is outside the vehicle, free-aiming, or no clone drives P1's vehicle.");
+    expect(vehicle_steer_bias(0.0f) == 0.0f && vehicle_steer_bias(0.02f) == 0.0f &&
+           std::fabs(vehicle_steer_bias(0.15f)) > 0.04f &&
+           std::fabs(vehicle_steer_bias(1.f, 0.f) - (-0.68f)) < 0.001f &&
+           std::fabs(vehicle_steer_bias(-1.f, 0.f) - 0.68f) < 0.001f &&
+           vehicle_steer_bias(0.5f, 10.f) == -vehicle_steer_bias(-0.5f, 10.f) &&
+           std::fabs(vehicle_steer_bias(1.f, 30.f)) < 0.22f &&
+           std::fabs(vehicle_steer_bias(1.f, 30.f)) > 0.14f,
+           "Steering outputs radians with no double deadzone, realistic low-speed lock, and smooth high-speed attenuation.");
+    {
+        const float firstStep = step_vehicle_steer(0.0f, -0.68f, 0.016f);
+        const float returnStep = step_vehicle_steer(-0.4f, 0.0f, 0.016f);
+        expect(firstStep < 0.0f && firstStep > -0.10f &&
+               std::fabs(returnStep - (-0.4f)) > std::fabs(firstStep),
+               "Steering rate-limits sudden key/stick inputs and returns to center faster than it turns in.");
+    }
+    expect(desired_walk_pace(0.10f, false, false) < 0.50f &&
+           desired_walk_pace(1.0f, false, false) == 2.0f &&
+           desired_walk_pace(1.0f, false, true) == 1.0f &&
+           desired_walk_pace(0.5f, true, false) == 3.0f,
+           "Analog walking supports slow strolls, full jog, walk modifier, and sprint.");
+    {
+        CloneSlot walker{};
+        walker.wasMoving = true;
+        walker.lastTaskHdgRad = 0.0f;
+        walker.lastWalkPace = 1.5f;
+        walker.lastWalkTaskMs = 1000;
+        expect(!refresh_walk_task(walker, 0.0f, 1.5f, 1250) &&
+               refresh_walk_task(walker, 0.0f, 1.5f, 1340) &&
+               !refresh_walk_task(walker, 0.05f, 1.6f, 1100) &&
+               refresh_walk_task(walker, 0.30f, 1.5f, 1020),
+               "Walk task refreshes responsively around obstacles and turns without spamming every frame.");
+    }
 
     guard.release_all();
 }

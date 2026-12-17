@@ -332,7 +332,11 @@ struct CloneSlot {
     bool armed = false;
     float lastTaskHdgRad = -10.0f;
     float lastWalkPace = 0.0f;
+    float smoothedPace = 0.0f;
+    std::uint64_t stopDecelUntilMs = 0;
     int lastDriveAction = -1;
+    float currentSteerBias = 0.0f;
+    float lastFwdSpeed = 0.0f;
     Vec3 lastVehPos{};
     std::uint64_t lastVehPosMs = 0;
     std::uint64_t deadSinceMs = 0;
@@ -873,12 +877,20 @@ struct CoopCamera {
 
         Vec3 desiredLook{groupCenter.x, groupCenter.y, groupCenter.z + 0.65f};
 
-        float posAlpha   = 1.0f - std::exp(-5.5f * dt);
-        float pitchAlpha = 1.0f - std::exp(-12.0f * dt);
-        lookAt = lerp_vec3(lookAt, desiredLook, posAlpha);
-        currentRadius = currentRadius + (targetRadius - currentRadius) * posAlpha;
-        currentPitch  = currentPitch  + (targetPitch  - currentPitch)  * pitchAlpha;
-        fov = fov + (targetFov - fov) * posAlpha;
+        if (dist_sq(lookAt, desiredLook) > 35.0f * 35.0f) {
+            lookAt = desiredLook;
+            currentRadius = targetRadius;
+            currentPitch = targetPitch;
+            fov = targetFov;
+        } else {
+            float lookAlpha  = 1.0f - std::exp(-11.0f * dt);
+            float zoomAlpha  = 1.0f - std::exp(-4.5f * dt);
+            float pitchAlpha = 1.0f - std::exp(-12.0f * dt);
+            lookAt = lerp_vec3(lookAt, desiredLook, lookAlpha);
+            currentRadius = currentRadius + (targetRadius - currentRadius) * zoomAlpha;
+            currentPitch  = currentPitch  + (targetPitch  - currentPitch)  * pitchAlpha;
+            fov = fov + (targetFov - fov) * zoomAlpha;
+        }
 
         float fx = -std::sin(yawRad);
         float fy =  std::cos(yawRad);
@@ -1671,7 +1683,7 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
             in.steerLeft  = lx < -0.25f;
             in.steerRight = lx > 0.25f;
             in.handbrake  = (b & ((1u << 1) | (1u << 5))) != 0;
-            in.boost      = in.accel && ((b & (1u << 5)) != 0);
+            in.boost      = in.accel && !in.handbrake;
             jumpDown      = (b & 1u) != 0;
             vehDown       = (b & (1u << 3)) != 0;
             wpnDown       = (b & (1u << 4)) != 0;
@@ -1887,10 +1899,32 @@ coop_input::Route protagonist_route(InputDevice primary, bool soloAutomatic, boo
     return static_cast<Route>(static_cast<std::uint32_t>(Route::Controller1) + (slot - kControllerSlots.begin()));
 }
 
-coop_input::Route vehicle_camera_route(bool gameplayBlocked, bool playerInVeh, bool p1Aiming,
-                                       InputDevice driverDevice) {
+float vehicle_steer_bias(float steer, float speedMps = 0.0f) {
+    // SET_VEHICLE_STEER_BIAS writes radians directly to the vehicle steering component (0x74D5E091),
+    // unlike internal AI helpers that multiply normalized [-1,1] by GetMaxSteerAngle() (~0.65-0.70 rad).
+    // Apply a progressive curve in radians with speed-sensitive attenuation matching RAGE player driving.
+    const float mag = clampf(std::fabs(steer), 0.0f, 1.0f);
+    if (mag <= 0.02f) return 0.0f;
+    constexpr float kMaxSteerRad = 0.68f;
+    const float curved = mag * (0.45f + 0.55f * mag);
+    const float absSpeed = std::fabs(speedMps);
+    const float speedScale = 1.0f / (1.0f + 0.11f * std::max(0.0f, absSpeed - 5.0f));
+    return -std::copysign(kMaxSteerRad * curved * speedScale, steer);
+}
+
+float step_vehicle_steer(float currentBias, float targetBias, float dt) {
+    const bool returning = std::fabs(targetBias) < std::fabs(currentBias) ||
+                           (targetBias * currentBias < 0.0f);
+    const float rate = returning ? 9.0f : 2.6f;
+    const float maxDelta = rate * clampf(dt, 0.001f, 0.1f);
+    const float delta = targetBias - currentBias;
+    if (std::fabs(delta) <= maxDelta) return targetBias;
+    return currentBias + std::copysign(maxDelta, delta);
+}
+
+coop_input::Route vehicle_camera_route(bool playerInVeh, bool p1Aiming, InputDevice driverDevice) {
     using coop_input::Route;
-    if (gameplayBlocked || !playerInVeh || p1Aiming || driverDevice == InputDevice::None) {
+    if (!playerInVeh || p1Aiming || driverDevice == InputDevice::None) {
         return Route::Legacy;
     }
     if (driverDevice == InputDevice::Keyboard) return Route::Keyboard;
@@ -3456,12 +3490,18 @@ void restore_solo(Ref player, bool clearTasks, PlayerAimPose& pose, ProtagonistC
     camera.update_clone_session(true, false);
 }
 
+float desired_walk_pace(float inputMag, bool sprint, bool walk) {
+    if (sprint) return 3.0f;
+    if (walk) return 1.0f;
+    return clampf(0.25f + clampf(inputMag, 0.0f, 1.0f) * 1.75f, 0.25f, 2.0f);
+}
+
 bool refresh_walk_task(const CloneSlot& clone, float heading, float pace, std::uint64_t now) {
     if (!clone.wasMoving || clone.lastTaskHdgRad < 0.0f) return true;
     const auto elapsed = now - clone.lastWalkTaskMs;
     const float turn = angle_diff_rad(heading, clone.lastTaskHdgRad);
-    return turn > 0.32f || (elapsed >= 90 && (turn > 0.13f ||
-        std::fabs(pace - clone.lastWalkPace) > 0.20f)) || elapsed >= 450;
+    return turn > 0.26f || (elapsed >= 80 && (turn > 0.10f ||
+        std::fabs(pace - clone.lastWalkPace) > 0.25f)) || elapsed >= 340;
 }
 
 Vec3 spot_near_player(Ref player, bool hasForward, int cloneIdx) {
@@ -3557,6 +3597,7 @@ void run(void*) {
         }
     }
 
+    const bool hasFrameTime     = has("GET_FRAME_TIME");
     const bool hasForward       = has("GET_ENTITY_FORWARD_VECTOR");
     const bool hasCamCoord      = has("GET_GAMEPLAY_CAM_COORD");
     const bool hasCamFov        = has("GET_GAMEPLAY_CAM_FOV");
@@ -3849,7 +3890,9 @@ void run(void*) {
     };
 
     std::uint64_t lastAiLockMs = 0;
-    std::uint64_t lastTickMs = now_ms();
+    auto lastTickClock = std::chrono::steady_clock::now();
+    int idleCamPokeCounterPulse = 0;
+    int idleCamSuppressTicks = 0;
     bool prevJump[static_cast<int>(InputDevice::Count)]{};
     bool prevVehToggle[static_cast<int>(InputDevice::Count)]{};
     bool prevWeaponCycle[static_cast<int>(InputDevice::Count)]{};
@@ -3905,11 +3948,19 @@ void run(void*) {
         api->script_wait((!removals.empty() || !pendingSpawns.empty() || !pendingSwaps.empty() || !clones.empty() ||
                           (autoReviveClones && !corpses.empty()) || coopCam.active || menu.IsOpen()) ? 0 : 30);
 
-        std::uint64_t tNow = now_ms();
-        float dt = static_cast<float>(tNow - lastTickMs) / 1000.0f;
+        const auto tickClock = std::chrono::steady_clock::now();
+        std::uint64_t tNow = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(tickClock.time_since_epoch()).count());
+        float dt = std::chrono::duration<float>(tickClock - lastTickClock).count();
+        lastTickClock = tickClock;
+        if (hasFrameTime) {
+            const float engineDt = A::GET_FRAME_TIME();
+            if (dispatched() && std::isfinite(engineDt) && engineDt >= 0.001f && engineDt <= 0.1f) {
+                dt = engineDt;
+            }
+        }
         if (dt > 0.1f) dt = 0.1f;
         if (dt < 0.004f) dt = 0.004f;
-        lastTickMs = tNow;
 
         player = A::PLAYER_PED_ID();
         const bool playing = valid(player) && A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX());
@@ -5606,10 +5657,17 @@ void run(void*) {
             }
         }
 
+        // Testing lends the main device to a clone while P1 gameplay is muted.
+        // Resolve it identically for the vehicle controls and for camera look.
+        const auto activeDevice = [&](const CloneSlot& clone) {
+            return legacyDemo ? demo_device(clone.slotId, g_demoTarget, primaryPad, clones)
+                              : clone_gameplay_device(clone, g_demoTarget, primaryPad);
+        };
         const bool pauseForVehicle = coopCam.selected && allInSameVeh;
         if (pauseForVehicle != coopCam.pausedForVehicle) {
             coopCam.pausedForVehicle = pauseForVehicle;
             if (pauseForVehicle) {
+                coopCam.hasPose = false;
                 set_status("Shared vehicle | Dynamic camera resumes when the team separates");
             } else {
                 coopCam.nextAttemptMs = 0;
@@ -5632,15 +5690,14 @@ void run(void*) {
                 if (valid(wheelPed) && !same(wheelPed, player)) {
                     for (const auto& c : clones) {
                         if (same(c.actor, wheelPed)) {
-                            vehicleDriverDev = c.device;
+                            vehicleDriverDev = activeDevice(c);
                             break;
                         }
                     }
                 }
             }
             const bool p1AimingVeh = hasFreeAimCheck && A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX());
-            inputBridge.SetCameraRoute(
-                vehicle_camera_route(g_demoTarget != 0, playerInVeh, p1AimingVeh, vehicleDriverDev));
+            inputBridge.SetCameraRoute(vehicle_camera_route(playerInVeh, p1AimingVeh, vehicleDriverDev));
         }
         if (useDynamicCamera && !coopCam.active && tNow >= coopCam.nextAttemptMs) {
             if (coopCam.hasPose) {
@@ -5657,19 +5714,26 @@ void run(void*) {
         }
         if (coopCam.active) {
             // Prevent cinematic black horizontal bars (idle cam / cinematic cam button) during Dynamic camera.
-            // Pulse INPUT_LOOK_LR above the stick deadzone (0.35f) every 6s (or immediately when cinematicView fires)
-            // so the game's idle timer actually resets even while the protagonist controller is idle/muted.
+            // Use a balanced +/- pulse every 20s and suppress reading grot on the poke ticks so the camera never jerks.
             if (hasDisableControl) {
                 A::DISABLE_CONTROL_ACTION(0, joaat("INPUT_VEH_CIN_CAM"), true);
                 A::DISABLE_CONTROL_ACTION(0, 0x53296B75u /* INPUT_INSPECT_ZOOM */, true);
             }
-            if (hasSetCtrlVal && (cinematicView || (tNow - lastIdleCamPokeMs >= 6000))) {
-                A::SET_CONTROL_VALUE_NEXT_FRAME(0, 0xA987235Fu /* INPUT_LOOK_LR */, 0.35f);
-                A::SET_CONTROL_VALUE_NEXT_FRAME(0, 0xD2047988u /* INPUT_LOOK_UD */, 0.15f);
-                lastIdleCamPokeMs = tNow;
+            if (hasSetCtrlVal) {
+                if (idleCamPokeCounterPulse > 0) {
+                    A::SET_CONTROL_VALUE_NEXT_FRAME(0, 0xA987235Fu /* INPUT_LOOK_LR */, -0.20f);
+                    --idleCamPokeCounterPulse;
+                } else if (cinematicView || (tNow - lastIdleCamPokeMs >= 20000)) {
+                    A::SET_CONTROL_VALUE_NEXT_FRAME(0, 0xA987235Fu /* INPUT_LOOK_LR */, 0.20f);
+                    idleCamPokeCounterPulse = 1;
+                    idleCamSuppressTicks = 2;
+                    lastIdleCamPokeMs = tNow;
+                }
             }
+            const bool suppressOrbit = idleCamSuppressTicks > 0;
+            if (idleCamSuppressTicks > 0) --idleCamSuppressTicks;
             const bool wasRendering = coopCam.renderConfirmed;
-            const bool followGameplayOrbit = gameplayView && !cinematicView && hasCamRot;
+            const bool followGameplayOrbit = gameplayView && !cinematicView && hasCamRot && !suppressOrbit;
             const Vec3 grot = followGameplayOrbit ? A::GET_GAMEPLAY_CAM_ROT(2) : Vec3{};
             const bool lookingBehind = followGameplayOrbit && hasLookBehind && A::IS_GAMEPLAY_CAM_LOOKING_BEHIND();
             coopCam.update(groupPositions, dt, followGameplayOrbit && finite(grot), grot, lookingBehind);
@@ -5956,6 +6020,7 @@ void run(void*) {
                 c.leavePendingUntilMs = 0;
                 c.lastDriveAction = -1;
                 c.lastVehPosMs = 0;
+                c.lastFwdSpeed = 0.0f;
                 if (inVeh) {
                     c.enteredVehAtMs = tNow;
                     c.wasMoving = false;
@@ -5964,9 +6029,7 @@ void run(void*) {
                 }
             }
 
-            const InputDevice device = legacyDemo
-                ? demo_device(c.slotId, g_demoTarget, primaryPad, clones)
-                : clone_gameplay_device(c, g_demoTarget, primaryPad);
+            const InputDevice device = activeDevice(c);
             CloneInput in = device == InputDevice::None ? CloneInput{} :
                 read_device_input(device, padStates, padConnected, winmmPads, prevJump, prevVehToggle,
                                   prevWeaponCycle, prevInteract, keyboardInput);
@@ -6247,61 +6310,74 @@ void run(void*) {
                         if (same(c.targetVeh, veh) && c.targetSeat == kDriverSeat) {
                             clear_clone_veh_target(c);
                         }
-                        // Proportional analog steering via SET_VEHICLE_STEER_BIAS (Friendzone style)
-                        if (hasSteerBias) {
-                            A::SET_VEHICLE_STEER_BIAS(veh, std::fabs(in.steer) > 0.15f ? -in.steer : 0.0f);
-                        }
-
-                        // Measure forward speed along vehicle nose to separate braking from smooth reverse
-                        float fwdSpeed = 0.0f;
+                        // Measure forward speed along vehicle nose without 0ms-tick glitches
+                        float fwdSpeed = c.lastFwdSpeed;
                         Vec3 vp = A::GET_ENTITY_COORDS(veh, true);
                         if (finite(vp)) {
-                            if (hasForward && c.lastVehPosMs > 0 && tNow > c.lastVehPosMs && (tNow - c.lastVehPosMs) < 500) {
+                            if (c.lastVehPosMs == 0 || (tNow - c.lastVehPosMs) >= 500) {
+                                c.lastVehPos = vp;
+                                c.lastVehPosMs = tNow;
+                                c.lastFwdSpeed = 0.0f;
+                                fwdSpeed = 0.0f;
+                            } else if (hasForward && (tNow - c.lastVehPosMs) >= 20) {
                                 Vec3 fw = A::GET_ENTITY_FORWARD_VECTOR(veh);
                                 if (finite(fw)) {
                                     float dtVeh = static_cast<float>(tNow - c.lastVehPosMs) / 1000.0f;
                                     fwdSpeed = ((vp.x - c.lastVehPos.x) * fw.x + (vp.y - c.lastVehPos.y) * fw.y) / dtVeh;
+                                    c.lastFwdSpeed = fwdSpeed;
                                 }
+                                c.lastVehPos = vp;
+                                c.lastVehPosMs = tNow;
                             }
-                            c.lastVehPos = vp;
-                            c.lastVehPosMs = tNow;
                         }
 
                         int action = 0;
                         if (in.handbrake) {
-                            action = 1;
+                            action = 6; // handbrake (sets 0x281E61A5 = 1.0f)
                         } else if (in.throttle > 0.15f) {
+                            // In GTA VI build 1794606036, vtable 0x1466C39C0 drives straight without
+                            // touching steering component 0x74D5E091: action 9 = 0.5f throttle (cruise),
+                            // action 34 = 1.0f full throttle (matches P1 top speed).
                             if (!hasSteerBias && in.steerLeft) action = 7;
                             else if (!hasSteerBias && in.steerRight) action = 8;
-                            else action = (in.boost || in.throttle > 0.7f) ? 23 : 9;
+                            else action = (in.boost || in.throttle > 0.65f) ? 34 : 9;
                         } else if (in.brake > 0.15f && fwdSpeed > 1.5f) {
-                            action = 6; // braking while moving forward
+                            action = 24; // foot brake without handbrake so high-speed braking does not spin out
                         } else if (in.brake > 0.15f) {
-                            // Use native AI reverse driving action (13=rev+left, 14=rev+right, 28=reverse straight)
-                            action = in.steerLeft ? 13 : (in.steerRight ? 14 : 28);
+                            // When SET_VEHICLE_STEER_BIAS is available, use straight reverse (28)
+                            // so steering is not doubled by actions 13/14.
+                            action = hasSteerBias ? 28 : (in.steerLeft ? 13 : (in.steerRight ? 14 : 28));
                         } else if (!hasSteerBias && in.steerLeft) {
                             action = 4;
                         } else if (!hasSteerBias && in.steerRight) {
                             action = 5;
                         }
 
-                        // Keep the stationary driver tasked while P1 boards or rides.
-                        // Do not change the driving cadence for unrelated vehicles.
+                        // Always keep a temp action alive (never let it expire while rolling or parked),
+                        // otherwise ambient driver AI wakes up and yanks the car hard right toward the curb.
+                        // Action 1 applies only 0.2f light engine braking without touching steering 0x74D5E091.
                         const bool holdIdle = c.usesNpcAppearance || same(playerVehicle, veh) ||
                             (boarding.pending() && same(boarding.driver, c.actor) && same(boarding.reserved.vehicle, veh));
                         const bool keepDriverIdle = refresh_driver_idle(holdIdle, action, c.lastVehActionMs, tNow);
-                        if (hasVehTempAction &&
-                            (action != c.lastDriveAction || keepDriverIdle || (action != 0 && (tNow - c.lastVehActionMs >= 150)))) {
+                        if (hasVehTempAction) {
                             if (action != 0) {
-                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, action, 250);
-                            } else {
-                                // Hold idle cleanly so city traffic AI never drives a disguised NPC clone away
-                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, 1, holdIdle ? 280 : 100);
+                                if (action != c.lastDriveAction || (tNow - c.lastVehActionMs >= 180)) {
+                                    A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, action, 600);
+                                    c.lastDriveAction = action;
+                                    c.lastVehActionMs = tNow;
+                                }
+                            } else if (c.lastDriveAction != 0 || keepDriverIdle || (tNow - c.lastVehActionMs >= 220)) {
+                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, 1, 500);
+                                c.lastDriveAction = 0;
+                                c.lastVehActionMs = tNow;
                             }
-                            c.lastDriveAction = action;
-                            c.lastVehActionMs = tNow;
                         }
+                        // Apply speed-sensitive, rate-limited steering after each task refresh.
+                        const float targetBias = vehicle_steer_bias(in.steer, fwdSpeed);
+                        c.currentSteerBias = step_vehicle_steer(c.currentSteerBias, targetBias, dt);
+                        if (hasSteerBias) A::SET_VEHICLE_STEER_BIAS(veh, c.currentSteerBias);
                     } else {
+                        c.currentSteerBias = 0.0f;
                         const bool inFrontPassenger = valid(veh) && hasGetSeat &&
                             same(A::GET_PED_IN_VEHICLE_SEAT(veh, kFrontPassengerSeat), c.actor);
                         const bool driverSeatOpen = inFrontPassenger &&
@@ -6382,6 +6458,7 @@ void run(void*) {
             }
             c.prevPassengerAccel = false;
             c.shuffleUntilMs = 0;
+            c.currentSteerBias = 0.0f;
 
             if (in.weaponCyclePressed) {
                 cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
@@ -6394,6 +6471,8 @@ void run(void*) {
                 const bool freshAim = !c.wasAiming;
                 c.wasAiming = true;
                 c.wasMoving = false;
+                c.smoothedPace = 0.0f;
+                c.stopDecelUntilMs = 0;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
 
                 float aimDx = camFx, aimDy = camFy;
@@ -6470,6 +6549,8 @@ void run(void*) {
                 c.lastJumpMs = tNow;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
                 c.wasMoving = false;
+                c.smoothedPace = 0.0f;
+                c.stopDecelUntilMs = 0;
                 A::TASK_JUMP(c.actor, false);
                 continue;
             }
@@ -6477,24 +6558,31 @@ void run(void*) {
 
             const float inputMag = std::min(1.0f, std::hypot(in.moveFwd, in.moveRight));
             if (inputMag > 0.08f && finite(cpos)) {
+                c.stopDecelUntilMs = 0;
                 float dx = camFx * in.moveFwd + camRx * in.moveRight;
                 float dy = camFy * in.moveFwd + camRy * in.moveRight;
                 const float length = std::hypot(dx, dy);
                 dx /= length;
                 dy /= length;
                 const float heading = wrap_rad(std::atan2(-dx, dy));
-                const float pace = in.sprint ? 3.0f : in.walk ? 1.0f : clampf(inputMag * 2.0f, 0.8f, 2.0f);
+                const float targetPace = desired_walk_pace(inputMag, in.sprint, in.walk);
+                const float paceAlpha = 1.0f - std::exp(-(targetPace > c.smoothedPace ? 12.0f : 16.0f) * dt);
+                c.smoothedPace = c.wasMoving
+                    ? (c.smoothedPace + (targetPace - c.smoothedPace) * paceAlpha)
+                    : targetPace;
 
                 if (mode == MoveMode::Anim && hasWalkTask) {
-                    if (refresh_walk_task(c, heading, pace, tNow)) {
-                        const Vec3 dest{cpos.x + dx * 6.0f, cpos.y + dy * 6.0f, cpos.z};
-                        A::TASK_GO_TO_COORD_ANY_MEANS(c.actor, dest, pace, Ref{}, false, 0, 0.0f);
+                    if (refresh_walk_task(c, heading, targetPace, tNow)) {
+                        // Keep the navmesh target close (4.5 m) so it stays on the local navmesh
+                        // near walls/curbs/vehicles instead of projecting inside obstacles.
+                        const Vec3 dest{cpos.x + dx * 4.5f, cpos.y + dy * 4.5f, cpos.z};
+                        A::TASK_GO_TO_COORD_ANY_MEANS(c.actor, dest, targetPace, Ref{}, false, 0, 0.0f);
                         c.lastWalkTaskMs = tNow;
                         c.lastTaskHdgRad = heading;
-                        c.lastWalkPace = pace;
+                        c.lastWalkPace = targetPace;
                     }
                     if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor, heading);
-                    if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, pace);
+                    if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, c.smoothedPace);
                 } else {
                     const float speed = (in.sprint ? 6.5f : 2.4f) * inputMag;
                     const Vec3 next{cpos.x + dx * speed * dt, cpos.y + dy * speed * dt, cpos.z};
@@ -6505,6 +6593,8 @@ void run(void*) {
             } else if (c.wasMoving) {
                 c.wasMoving = false;
                 c.lastTaskHdgRad = -10.0f;
+                c.smoothedPace = 0.0f;
+                c.stopDecelUntilMs = 0;
                 if (mode == MoveMode::Anim) {
                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor, 0.0f);
                     if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
