@@ -10,10 +10,10 @@ from hashlib import sha256
 RUST = '+1.98.1'
 TARGET = 'x86_64-pc-windows-msvc'
 SDK = '10.0.22621.0'
-HOST_BUILD = '4playerscoop-v2.0.1'
+HOST_BUILD = '4playerscoop-v2.0.2'
 OUTPUTS = {
     'vodka-coop.exe': f'rust/{TARGET}/release/vodka.exe',
-    'runtime/shvi/shvi_core.dll': 'core/Release/shvi_core.dll',
+    'runtime/shvi/shvi_core.dll': 'plugin/shvi/Release/shvi_core.dll',
     'runtime/shvi/plugins/story_probe.asi': 'plugin/Release/story_probe.asi',
 }
 
@@ -55,11 +55,14 @@ def compile_all(root):
         *(f'-DFETCHCONTENT_SOURCE_DIR_{d.upper()}={src / d}'
           for d in ('minhook', 'imgui', 'zycore', 'zydis')))
     run('cmake', '-S', root / 'probe', '-B', root / 'plugin', *vs,
-        f'-DSHVI_SOURCE_DIR={hook}', '-DLARP_BUILD_SHVI_CAMERA_CORE=OFF')
+        f'-DSHVI_SOURCE_DIR={hook}', '-DLARP_BUILD_SHVI_CAMERA_CORE=ON',
+        '-DFETCHCONTENT_FULLY_DISCONNECTED=ON',
+        *(f'-DFETCHCONTENT_SOURCE_DIR_{d.upper()}={src / d}'
+          for d in ('minhook', 'imgui', 'zycore', 'zydis')))
     for folder, targets, pattern in [
-        ('core', ['shvi_core', 'shvi_tests', 'shvi_trainer_tests', 'shvi_overlay_warp'],
+        ('core', ['shvi_tests', 'shvi_trainer_tests', 'shvi_overlay_warp'],
          '^(shvi_tests|trainer_logic|overlay_warp_.*)$'),
-        ('plugin', ['story_probe', 'coop_regression'], '^coop_regression$')
+        ('plugin', ['larp_camera_core', 'story_probe', 'coop_regression'], '^coop_regression$')
     ]:
         run('cmake', '--build', root / folder, '--config', 'Release', '--target', *targets)
         report = root / folder / 'results.xml'
@@ -81,8 +84,8 @@ def compile_all(root):
     if f'VODKA-BUILD-ID:{HOST_BUILD};'.encode() not in host_bin or b'VODKA-CPU:x86-64-v3;' not in host_bin:
         raise ValueError('VODKA host binary missing expected build or CPU markers')
     core_bin = (root / OUTPUTS['runtime/shvi/shvi_core.dll']).read_bytes()
-    if b'coop perf:' not in core_bin:
-        raise ValueError('SHVI core binary missing idle overlay patch marker')
+    if b'coop perf:' not in core_bin or b'coop phone:' not in core_bin:
+        raise ValueError('SHVI core binary missing idle overlay or phone bridge marker')
 
 
 if __name__ == '__main__':

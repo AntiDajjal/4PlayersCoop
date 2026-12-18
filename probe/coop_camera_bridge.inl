@@ -63,7 +63,9 @@ bool hasRequestedView = false;
 std::uint64_t gameplayFrame = 0;
 std::uint64_t requestedOnFrame = 0;
 std::uint64_t generation = 0;
+LARGE_INTEGER requestedAt{};
 CoopCameraView sceneView{};
+LARGE_INTEGER sceneSampleAt{};
 bool hasSceneView = false;
 CoopCameraView appliedView{};
 bool hasAppliedView = false;
@@ -91,7 +93,8 @@ bool HasRecentApplication() {
     return hasAppliedView && gameplayFrame - appliedOnFrame <= kMaxFramesWithoutApplication;
 }
 
-std::int32_t Publish(const CoopCameraView* view, CoopCameraView* rendered) {
+std::int32_t PublishView(const CoopCameraView* view, CoopCameraView* rendered, bool moving) {
+    LARGE_INTEGER sampledAt{};
     if (view) {
         for (const auto& row : view->pose) {
             for (float value : row) {
@@ -101,11 +104,20 @@ std::int32_t Publish(const CoopCameraView* view, CoopCameraView* rendered) {
         const auto& position = view->pose[3];
         if (std::abs(position[0]) >= 1000000.0f || std::abs(position[1]) >= 1000000.0f ||
             !(view->fovDegrees >= 30.0f && view->fovDegrees <= 90.0f)) return SHVI_E_INVALID_ARG;
+        if (moving) {
+            for (float speed : view->velocity)
+                if (!std::isfinite(speed)) return SHVI_E_INVALID_ARG;
+            QueryPerformanceCounter(&sampledAt);
+        }
     }
 
     AcquireSRWLockExclusive(&viewLock);
     if (view) {
-        requestedView = *view;
+        std::memcpy(requestedView.pose, view->pose, sizeof(requestedView.pose));
+        requestedView.fovDegrees = view->fovDegrees;
+        for (int axis = 0; axis < 3; ++axis)
+            requestedView.velocity[axis] = moving ? view->velocity[axis] : 0.0f;
+        requestedAt = sampledAt;
         hasRequestedView = true;
         requestedOnFrame = gameplayFrame;
     } else {
@@ -116,6 +128,14 @@ std::int32_t Publish(const CoopCameraView* view, CoopCameraView* rendered) {
     ReleaseSRWLockExclusive(&viewLock);
     if (!view) return SHVI_OK;
     return recentlyApplied ? kCoopViewApplied : SHVI_E_NOT_READY;
+}
+
+std::int32_t Publish(const CoopCameraView* view, CoopCameraView* rendered) {
+    return PublishView(view, rendered, false);
+}
+
+std::int32_t PublishMoving(const CoopCameraView* view) {
+    return PublishView(view, nullptr, true);
 }
 
 void SetPose(EngineCameraPose& pose, const CoopCameraView& view) {
@@ -135,6 +155,7 @@ void PublishGameplaySceneCamera(const EngineCameraInput* input) {
     AcquireSRWLockShared(&viewLock);
     const bool haveView = hasRequestedView;
     const auto requestGeneration = generation;
+    const auto sampledAt = requestedAt;
     if (haveView) view = requestedView;
     ReleaseSRWLockShared(&viewLock);
     if (!haveView) {
@@ -152,6 +173,7 @@ void PublishGameplaySceneCamera(const EngineCameraInput* input) {
     AcquireSRWLockExclusive(&viewLock);
     if (generation == requestGeneration) {
         sceneView = view;
+        sceneSampleAt = sampledAt;
         hasSceneView = true;
     }
     ReleaseSRWLockExclusive(&viewLock);
@@ -201,8 +223,22 @@ void BuildGameplayFrame() {
         ClearView();
     }
     const bool haveView = hasSceneView;
+    const auto sampledAt = sceneSampleAt;
     if (haveView) frame = {sceneView, generation, gameplayFrame};
     ReleaseSRWLockExclusive(&viewLock);
+
+    if (haveView && sampledAt.QuadPart) {
+        static const LARGE_INTEGER frequency = [] {
+            LARGE_INTEGER value{};
+            QueryPerformanceFrequency(&value);
+            return value;
+        }();
+        LARGE_INTEGER now{};
+        if (frequency.QuadPart && QueryPerformanceCounter(&now)) {
+            const auto elapsed = static_cast<float>(double(now.QuadPart - sampledAt.QuadPart) / frequency.QuadPart);
+            extrapolate_coop_camera(frame.view, elapsed);
+        }
+    }
 
     // Keep one pose per frame even when the script publishes a new one mid-frame.
     const auto* previousFrame = currentFrame;
@@ -365,6 +401,7 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size) {
 
     table.Bind<std::int32_t(const CoopCameraView*, CoopCameraView*)>(
         EngineHash("VI_COOP_SCENE_CAMERA"), &Publish);
+    table.Bind<std::int32_t(const CoopCameraView*)>(EngineHash("VI_COOP_SCENE_CAMERA_MOVING"), &PublishMoving);
     SHVI_LOG("coop camera: scene camera, control heading and viewport hooks installed");
 }
 

@@ -605,10 +605,14 @@ coop_health::Mode load_health_bars(const std::filesystem::path& path) {
     return coop_health::parse(coop_ini_value(ini, "health_bars"));
 }
 
-bool coop_setting_is(const std::filesystem::path& path, std::string_view key, std::string_view value) {
+std::string load_coop_setting(const std::filesystem::path& path, std::string_view key) {
     std::ifstream file(path);
     const std::string ini((std::istreambuf_iterator<char>(file)), {});
-    return coop_ini_value(ini, key) == value;
+    return std::string(coop_ini_value(ini, key));
+}
+
+bool coop_setting_is(const std::filesystem::path& path, std::string_view key, std::string_view value) {
+    return load_coop_setting(path, key) == value;
 }
 
 bool save_coop_setting(const std::filesystem::path& path, std::string_view key, std::string_view setting) {
@@ -749,6 +753,55 @@ Vec3 spot_in_front(Ref player, bool hasForward, float dist) {
 
 bool build_cam_basis_3d(Vec3 camPos, Vec3 lookTarget, Vec3& outFwd, Vec3& outRight, Vec3& outUp);
 constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
+constexpr auto kPublishMovingCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA_MOVING");
+constexpr auto kGetEntityVelocity = shvi::sdk::EngineHash("GET_ENTITY_VELOCITY");
+constexpr auto kPhoneState = shvi::sdk::EngineHash("VI_COOP_PHONE_STATE");
+constexpr auto kPhoneOverlayMode = shvi::sdk::EngineHash("VI_COOP_PHONE_OVERLAY_MODE");
+
+void release_coop_view() {
+    shvi::invoke<std::int32_t>(kPublishCoopView, static_cast<const CoopCameraView*>(nullptr),
+                              static_cast<CoopCameraView*>(nullptr));
+}
+
+std::optional<Vec3> horizontal_vehicle_forward(Vec3 forward) {
+    const float length = std::hypot(forward.x, forward.y);
+    if (!std::isfinite(length) || length < 0.001f) return std::nullopt;
+    return Vec3{forward.x / length, forward.y / length, 0.0f};
+}
+
+struct VehicleChasePose {
+    float back, right, height, relativeYaw, lookAhead, lookAheadHeight, roll, fov;
+
+    static std::optional<VehicleChasePose> capture(Vec3 vehicle, Vec3 forward, Vec3 camera, Vec3 rotation, float fov) {
+        const auto axis = horizontal_vehicle_forward(forward);
+        if (!axis || !finite(vehicle) || !finite(camera) || !finite(rotation) || !(fov >= 30.0f && fov <= 90.0f))
+            return std::nullopt;
+        const float dx = camera.x - vehicle.x, dy = camera.y - vehicle.y;
+        const float ahead = std::hypot(dx, dy);
+        // The native camera can start closing in before the phone state changes.
+        if (ahead < 3.5f) return std::nullopt;
+        return VehicleChasePose{-(dx * axis->x + dy * axis->y), dx * axis->y - dy * axis->x,
+            camera.z - vehicle.z, wrap_rad(rotation.z - std::atan2(-axis->x, axis->y)), ahead,
+            ahead * std::tan(rotation.x), rotation.y, fov};
+    }
+
+    std::optional<CoopCameraView> track(Vec3 vehicle, Vec3 forward) const {
+        const auto axis = horizontal_vehicle_forward(forward);
+        if (!axis || !finite(vehicle)) return std::nullopt;
+        const Vec3 camera{vehicle.x - back * axis->x + right * axis->y,
+                          vehicle.y - back * axis->y - right * axis->x, vehicle.z + height};
+        const float yaw = std::atan2(-axis->x, axis->y) + relativeYaw;
+        const float pitch = std::atan2(lookAheadHeight, lookAhead);
+        const Vec3 fwd{-std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch), std::sin(pitch)};
+        const Vec3 levelRight{std::cos(yaw), std::sin(yaw), 0.0f};
+        const Vec3 levelUp{levelRight.y * fwd.z, -levelRight.x * fwd.z, std::cos(pitch)};
+        const float cr = std::cos(roll), sr = std::sin(roll);
+        return CoopCameraView{{{levelRight.x * cr - levelUp.x * sr, levelRight.y * cr - levelUp.y * sr, -levelUp.z * sr, 0.0f},
+                               {fwd.x, fwd.y, fwd.z, 0.0f},
+                               {levelUp.x * cr + levelRight.x * sr, levelUp.y * cr + levelRight.y * sr, levelUp.z * cr, 0.0f},
+                               {camera.x, camera.y, camera.z, 1.0f}}, fov};
+    }
+};
 
 // Shared camera for the story player and the clone.
 struct CoopCamera {
@@ -758,6 +811,7 @@ struct CoopCamera {
     bool active = false;
     bool hasPose = false;
     bool pausedForVehicle = false;
+    bool pausedForPhone = false;
     std::uint64_t nextAttemptMs = 0;
     float yawRad = 0.0f;
     float fov = 56.0f;
@@ -813,8 +867,7 @@ struct CoopCamera {
     }
 
     void disable() {
-        shvi::invoke<std::int32_t>(kPublishCoopView, static_cast<const CoopCameraView*>(nullptr),
-                                  static_cast<CoopCameraView*>(nullptr));
+        release_coop_view();
         active = false;
         renderConfirmed = false;
         shvi::api()->log("story_probe: coop camera released to gameplay");
@@ -826,6 +879,7 @@ struct CoopCamera {
         if (!enabled) {
             hasPose = false;
             pausedForVehicle = false;
+            pausedForPhone = false;
             if (active) disable();
         }
     }
@@ -2491,7 +2545,7 @@ struct PlayerShotOrigin {
 };
 
 void emit_bullet_ray(Ref shooter, std::uint32_t weaponHash, Vec3 from, Vec3 aimPos,
-                     bool hasShootIgnore, bool hasShootBullet, bool attached = false) {
+                     bool hasShootIgnore, bool hasShootBullet, bool attached = false, bool omitOwner = false) {
     // Extend ray 1.5m through the target center so it reliably connects with small or moving peds
     float dx = aimPos.x - from.x, dy = aimPos.y - from.y, dz = aimPos.z - from.z;
     float len = std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -2503,18 +2557,19 @@ void emit_bullet_ray(Ref shooter, std::uint32_t weaponHash, Vec3 from, Vec3 aimP
         from = Vec3{from.x + ux * startOff, from.y + uy * startOff, from.z + uz * startOff};
         to = Vec3{aimPos.x + ux * 1.5f, aimPos.y + uy * 1.5f, aimPos.z + uz * 1.5f};
     }
+    const Ref owner = omitOwner ? Ref{} : shooter;
     if (hasShootIgnore) {
         A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(
-            from, to, 35, true, weaponHash, shooter, true, 250.0f, false, shooter, Ref{});
+            from, to, 35, true, weaponHash, owner, true, 250.0f, false, shooter, Ref{});
     } else if (hasShootBullet) {
         A::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(
-            from, to, 35, true, weaponHash, shooter, false, 250.0f, false);
+            from, to, 35, true, weaponHash, owner, false, 250.0f, false);
     }
 }
 
 void fire_assisted_bullet(PlayerShotOrigin& origin, Ref shooter, std::uint32_t weaponHash, Vec3 aimPos,
                           std::uint64_t& lastShotMs, std::uint64_t now,
-                          bool hasWpnGroup, bool hasShootIgnore, bool hasShootBullet) {
+                          bool hasWpnGroup, bool hasShootIgnore, bool hasShootBullet, bool omitOwner = false) {
     if ((!hasShootIgnore && !hasShootBullet) || !valid(shooter) || !is_firearm_weapon(weaponHash)) return;
     std::uint64_t intervalMs = 220;
     int pellets = 1;
@@ -2543,7 +2598,7 @@ void fire_assisted_bullet(PlayerShotOrigin& origin, Ref shooter, std::uint32_t w
             to.z += r * 0.5f * (static_cast<float>(std::rand() % 200) / 100.0f - 1.0f);
         }
         emit_bullet_ray(shooter, weaponHash, from, to, hasShootIgnore, hasShootBullet,
-                        origin.last != PlayerShotOrigin::Source::Fallback);
+                        origin.last != PlayerShotOrigin::Source::Fallback, omitOwner);
     }
 }
 
@@ -2865,6 +2920,16 @@ private:
 };
 
 constexpr int kDriverSeat = -1;
+
+struct VehicleEntryLockActions {
+    bool unlock;
+    bool breakWindow;
+};
+
+constexpr VehicleEntryLockActions vehicle_entry_lock_actions(int lockStatus, int seat, bool npcDriverInSeat) {
+    return {lockStatus != 0 && lockStatus != 1,
+            seat == kDriverSeat && !npcDriverInSeat && (lockStatus == 7 || lockStatus == 2)};
+}
 constexpr int kFrontPassengerSeat = 0;
 constexpr int kVehicleEntryTimeoutMs = 8000;
 
@@ -2872,6 +2937,11 @@ void clear_clone_veh_target(CloneSlot& c) {
     c.targetVeh = {};
     c.targetSeat = -2;
     c.targetVehUntilMs = 0;
+}
+
+bool prefer_protagonist_vehicle(float playerDistanceSq, std::optional<float> otherDistanceSq) {
+    return playerDistanceSq <= 10.0f * 10.0f &&
+        (!otherDistanceSq || *otherDistanceSq > 3.0f * 3.0f);
 }
 
 struct PlayerIndicators {
@@ -3564,6 +3634,7 @@ void run(void*) {
     init_paths();
     const auto coopIni = coop_ini_path();
     auto healthBars = load_health_bars(coopIni);
+    auto phoneCameraMode = coop_phone::parse(load_coop_setting(coopIni, coop_phone::setting));
     bool ammoDisplay = !coop_setting_is(coopIni, "ammo_display", "off");
     bool infiniteAmmo = coop_setting_is(coopIni, "infinite_ammo", "on");
     PlayerIndicators indicators;
@@ -3576,7 +3647,18 @@ void run(void*) {
     set_status("Waiting for Story Mode...");
 
     const auto has = [api](const char* name) { return api->native_exists(shvi_engine_hash(name)) != 0; };
-    const bool healthAvailable = has("GET_ENTITY_HEALTH") && has("GET_ENTITY_MAX_HEALTH");
+    const bool hasEntityHealth = has("GET_ENTITY_HEALTH");
+    const bool healthAvailable = hasEntityHealth && has("GET_ENTITY_MAX_HEALTH");
+    const bool hasPhoneState = api->native_exists(kPhoneState);
+    const bool hasPhoneOverlayMode = api->native_exists(kPhoneOverlayMode);
+    const bool hasPhoneTask = has("IS_PED_RUNNING_MOBILE_PHONE_TASK");
+    const bool hasVehicleLockStatus = has("GET_VEHICLE_DOOR_LOCK_STATUS");
+    const bool hasSetVehicleLock = has("SET_VEHICLE_DOORS_LOCKED");
+    const bool hasRemoveVehicleWindow = has("REMOVE_VEHICLE_WINDOW");
+    const bool hasRelAffectsWanted = has("SET_RELATIONSHIP_GROUP_AFFECTS_WANTED_LEVEL");
+    const bool hasSuppressCrime = has("SUPPRESS_CRIME_THIS_FRAME");
+    const bool hasMeleeTarget = has("GET_MELEE_TARGET_FOR_PED");
+    const bool hasPedInCombat = has("IS_PED_IN_COMBAT");
     const bool menuAvailable = !g_overlayDisabled && has("UI_DRAW_RECT") && has("UI_DRAW_TEXT");
     const bool hasOverlayStatus = has("VI_COOP_OVERLAY_READY");
     g_menuAvailable.store(menuAvailable);
@@ -3599,6 +3681,8 @@ void run(void*) {
 
     const bool hasFrameTime     = has("GET_FRAME_TIME");
     const bool hasForward       = has("GET_ENTITY_FORWARD_VECTOR");
+    const bool hasEntityVelocity = api->native_exists(kGetEntityVelocity);
+    const bool hasMovingCamera = api->native_exists(kPublishMovingCoopView);
     const bool hasCamCoord      = has("GET_GAMEPLAY_CAM_COORD");
     const bool hasCamFov        = has("GET_GAMEPLAY_CAM_FOV");
     const bool hasCamRot        = has("GET_GAMEPLAY_CAM_ROT");
@@ -3764,6 +3848,7 @@ void run(void*) {
             if (hasSetRelGroup) A::SET_PED_RELATIONSHIP_GROUP_HASH(ped, playerRel);
             if (hasSetRelDef) A::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(ped, playerRel);
             if (hasSetRelBetween) A::SET_RELATIONSHIP_BETWEEN_GROUPS(0, playerRel, playerRel);
+            if (hasRelAffectsWanted) A::SET_RELATIONSHIP_GROUP_AFFECTS_WANTED_LEVEL(playerRel, false);
         }
         damageRules.Apply(ped, playerRel, friendlyFireEnabled);
     };
@@ -3922,6 +4007,18 @@ void run(void*) {
     RespawnRecovery recovery;
     GamepadMenuPoller padMenu;
     ProtagonistCombatState protCombat{};
+    coop_phone::CameraPolicy phoneCameraPolicy;
+    Ref chaseVehicle{};
+    std::optional<VehicleChasePose> chasePose;
+    Vec3 previousChasePosition{};
+    std::uint64_t previousChaseMs = 0;
+    bool chasePublished = false;
+    const auto set_phone_overlay = [&](bool active) {
+        if (hasPhoneOverlayMode) shvi::invoke<void>(kPhoneOverlayMode, std::int32_t{active});
+    };
+    struct CloneHealthSample { Ref actor{}; int health = 0; };
+    std::array<CloneHealthSample, 3> cloneHealthSamples{};
+    std::uint64_t suppressCrimeUntil = 0;
     std::uint64_t pendingTeamWeaponSyncAtMs = 0;
     std::uint64_t lastIdleCamPokeMs = 0;
     std::optional<AppearanceRequest> appearanceRequest;
@@ -4002,12 +4099,53 @@ void run(void*) {
             if (g_demoTarget) set_demo_target(0);
             boarding = {};
             if (coopCam.active) coopCam.disable();
+            if (chasePublished) release_coop_view();
+            chasePublished = false;
+            chaseVehicle = {};
+            chasePose.reset();
+            previousChaseMs = 0;
             coopCam.pausedForVehicle = false;
+            coopCam.pausedForPhone = false;
+            phoneCameraPolicy = {};
+            set_phone_overlay(false);
             coopCam.nextAttemptMs = 0;
+            cloneHealthSamples = {};
+            suppressCrimeUntil = 0;
             continue;
         }
 
         if (!g_keyboardRegistered) poll_hotkeys();
+
+        if (hasSuppressCrime && friendlyFireEnabled && (!clones.empty() || tNow < suppressCrimeUntil)) {
+            constexpr float kCloseCombatRadiusSq = 4.0f * 4.0f;
+            constexpr std::uint64_t kCrimeGraceMs = 600;
+            const auto position = A::GET_ENTITY_COORDS(player, true);
+            const auto meleeTarget = hasMeleeTarget ? A::GET_MELEE_TARGET_FOR_PED(player) : Ref{};
+            const bool inMelee = hasInMelee && A::IS_PED_IN_MELEE_COMBAT(player);
+            auto previousHealth = cloneHealthSamples;
+            cloneHealthSamples = {};
+            for (const auto& clone : clones) {
+                if (!valid(clone.actor) || !A::DOES_ENTITY_EXIST(clone.actor)) continue;
+                const auto clonePos = A::GET_ENTITY_COORDS(clone.actor, true);
+                const bool nearby = finite(position) && finite(clonePos) &&
+                    dist_sq(position, clonePos) <= kCloseCombatRadiusSq;
+                if (nearby && (same(meleeTarget, clone.actor) ||
+                    (inMelee && hasPedInCombat && A::IS_PED_IN_COMBAT(player, clone.actor)))) {
+                    suppressCrimeUntil = tNow + kCrimeGraceMs;
+                }
+                if (hasEntityHealth) {
+                    const int health = A::GET_ENTITY_HEALTH(clone.actor);
+                    const auto& previous = previousHealth[clone.slotId];
+                    if (nearby && same(previous.actor, clone.actor) && health < previous.health)
+                        suppressCrimeUntil = tNow + kCrimeGraceMs;
+                    cloneHealthSamples[clone.slotId] = {clone.actor, health};
+                }
+            }
+            if (tNow < suppressCrimeUntil) A::SUPPRESS_CRIME_THIS_FRAME(player, 0u, 0, 0, 0);
+        } else {
+            cloneHealthSamples = {};
+            suppressCrimeUntil = 0;
+        }
 
         const std::size_t previousBodies = corpses.size();
         const bool hadLiveClones = !clones.empty();
@@ -4326,6 +4464,7 @@ void run(void*) {
                 view.hasClones = !clones.empty();
                 view.cameraAvailable = coopCam.supported;
                 view.cameraSelected = coopCam.selected;
+                view.phoneCameraMode = phoneCameraMode;
                 view.borrowingEnabled = borrowingEnabled;
                 view.aimAvailable = hasAimedEntity;
                 view.clonePickupsEnabled = clonePickupsEnabled;
@@ -4455,6 +4594,12 @@ void run(void*) {
                         break;
                     case coop_menu::Operation::Camera:
                         g_reqToggleCam.store(true);
+                        break;
+                    case coop_menu::Operation::CyclePhoneCamera:
+                        phoneCameraMode = coop_phone::next(phoneCameraMode);
+                        if (!save_coop_setting(coopIni, coop_phone::setting,
+                                               coop_phone::keys[static_cast<unsigned>(phoneCameraMode)]))
+                            set_status("Phone mode changed, save failed");
                         break;
                     case coop_menu::Operation::CycleHealthBars:
                         healthBars = coop_health::next(healthBars);
@@ -5663,10 +5808,24 @@ void run(void*) {
             return legacyDemo ? demo_device(clone.slotId, g_demoTarget, primaryPad, clones)
                               : clone_gameplay_device(clone, g_demoTarget, primaryPad);
         };
-        const bool pauseForVehicle = coopCam.selected && allInSameVeh;
-        if (pauseForVehicle != coopCam.pausedForVehicle) {
-            coopCam.pausedForVehicle = pauseForVehicle;
-            if (pauseForVehicle) {
+        const bool gameplayView = hasGameplayView && A::IS_GAMEPLAY_CAM_RENDERING();
+        const bool cinematicView = (hasCinematicView && A::IS_CINEMATIC_CAM_RENDERING()) ||
+            (hasIdleCamera && A::IS_CINEMATIC_IDLE_CAM_RENDERING());
+        const bool normalView = gameplayView || cinematicView;
+        const bool sharedVehicle = coopCam.selected && allInSameVeh;
+        const bool cameraReady = coopCam.selected && tNow >= recovery.cameraAt && finite(ppos) &&
+            (clones.empty() || groupPositions.size() >= 2);
+        const bool screenFadedIn = cameraReady && (!hasScreenFade || A::IS_SCREEN_FADED_IN());
+        // Opening the phone can briefly take over the gameplay view.
+        const bool checkPhone = screenFadedIn && (phoneCameraMode == coop_phone::Mode::Overlay ||
+            (phoneCameraMode == coop_phone::Mode::Pause && !sharedVehicle && normalView));
+        const auto phoneState = checkPhone && hasPhoneState ? shvi::invoke<std::int32_t>(kPhoneState) : 0;
+        const bool phoneOpen = checkPhone && (hasPhoneState ? (phoneState & coop_phone::kOpen) != 0 :
+            hasPhoneTask && A::IS_PED_RUNNING_MOBILE_PHONE_TASK(player, true));
+        const coop_phone::CameraEligibility eligibility{cameraReady, sharedVehicle, screenFadedIn, normalView};
+        if (sharedVehicle != coopCam.pausedForVehicle) {
+            coopCam.pausedForVehicle = sharedVehicle;
+            if (sharedVehicle) {
                 coopCam.hasPose = false;
                 set_status("Shared vehicle | Dynamic camera resumes when the team separates");
             } else {
@@ -5674,15 +5833,75 @@ void run(void*) {
             }
         }
 
-        const bool gameplayView = hasGameplayView && A::IS_GAMEPLAY_CAM_RENDERING();
-        const bool cinematicView = (hasCinematicView && A::IS_CINEMATIC_CAM_RENDERING()) ||
-            (hasIdleCamera && A::IS_CINEMATIC_IDLE_CAM_RENDERING());
-        const bool useDynamicCamera = coopCam.selected && tNow >= recovery.cameraAt && !pauseForVehicle && finite(ppos) &&
-            (clones.empty() || groupPositions.size() >= 2) &&
-            (gameplayView || cinematicView) && (!hasScreenFade || A::IS_SCREEN_FADED_IN());
+        const auto cameraView = eligibility.view(phoneCameraMode, phoneOpen);
+        const auto phone = phoneCameraPolicy.update(phoneCameraMode, cameraView != coop_phone::CameraView::Native, phoneOpen,
+            hasPhoneOverlayMode && (phoneState & coop_phone::kFreshCapture) != 0, tNow);
+        set_phone_overlay(phone.overlay);
+        if (phone.pause != coopCam.pausedForPhone) {
+            coopCam.pausedForPhone = phone.pause;
+            if (phone.pause) coopCam.hasPose = false;
+            else coopCam.nextAttemptMs = 0;
+        }
+        const bool useDynamicCamera = cameraView == coop_phone::CameraView::Aerial && !phone.pause;
         if (coopCam.active && !useDynamicCamera) {
             coopCam.disable();
         }
+        const Ref chaseTarget = sharedVehicle && phoneCameraMode == coop_phone::Mode::Overlay ? playerVehicle : Ref{};
+        if (!same(chaseTarget, chaseVehicle)) {
+            chaseVehicle = chaseTarget;
+            chasePose.reset();
+            previousChaseMs = 0;
+        }
+        const bool sampleChase = screenFadedIn && !phoneOpen && gameplayView && !cinematicView && hasCamRot && hasCamFov;
+        const bool useChase = cameraView == coop_phone::CameraView::VehicleChase && !phone.pause;
+        std::optional<CoopCameraView> chaseView;
+        if ((sampleChase || (useChase && chasePose)) && hasForward && valid(chaseVehicle)) {
+            const Vec3 position = A::GET_ENTITY_COORDS(chaseVehicle, true);
+            const Vec3 forward = A::GET_ENTITY_FORWARD_VECTOR(chaseVehicle);
+            if (sampleChase) {
+                if (const auto sample = VehicleChasePose::capture(position, forward, A::GET_GAMEPLAY_CAM_COORD(),
+                        A::GET_GAMEPLAY_CAM_ROT(2), A::GET_GAMEPLAY_CAM_FOV())) {
+                    chasePose = sample;
+                }
+            } else {
+                chaseView = chasePose->track(position, forward);
+            }
+            if (chaseView && hasMovingCamera) {
+                Vec3 velocity{};
+                bool haveVelocity = false;
+                if (hasEntityVelocity) {
+                    velocity = shvi::invoke<Vec3>(kGetEntityVelocity, chaseVehicle.lo, chaseVehicle.hi);
+                    haveVelocity = dispatched() && finite(velocity);
+                }
+                if (!haveVelocity) {
+                    const auto elapsedMs = tNow - previousChaseMs;
+                    if (previousChaseMs && elapsedMs > 0 && elapsedMs <= 250) {
+                        const float scale = 1000.0f / static_cast<float>(elapsedMs);
+                        velocity = Vec3{(position.x - previousChasePosition.x) * scale,
+                                        (position.y - previousChasePosition.y) * scale,
+                                        (position.z - previousChasePosition.z) * scale};
+                    } else {
+                        velocity = {};
+                    }
+                }
+                if (finite(velocity)) {
+                    chaseView->velocity[0] = velocity.x;
+                    chaseView->velocity[1] = velocity.y;
+                    chaseView->velocity[2] = velocity.z;
+                }
+            }
+            if (finite(position) && tNow != previousChaseMs) {
+                previousChasePosition = position;
+                previousChaseMs = tNow;
+            }
+        }
+        if (chaseView) {
+            if (hasMovingCamera) shvi::invoke<std::int32_t>(kPublishMovingCoopView, &*chaseView);
+            else shvi::invoke<std::int32_t>(kPublishCoopView, &*chaseView, static_cast<CoopCameraView*>(nullptr));
+        } else if (chasePublished) {
+            release_coop_view();
+        }
+        chasePublished = chaseView.has_value();
         {
             InputDevice vehicleDriverDev = InputDevice::None;
             if (playerInVeh && valid(playerVehicle) && A::DOES_ENTITY_EXIST(playerVehicle)) {
@@ -5888,7 +6107,8 @@ void run(void*) {
                                 A::DISABLE_CONTROL_ACTION(0, 0x07CE1E61u, true);
                                 if (!hasPedShooting || !A::IS_PED_SHOOTING(player)) {
                                     fire_assisted_bullet(playerOrigin, player, protCurWpn, aimPos, protCombat.lastShotMs,
-                                                         tNow, hasWpnGroup, hasShootIgnore, hasShootBullet);
+                                                         tNow, hasWpnGroup, hasShootIgnore, hasShootBullet,
+                                                         team_aim(target, player, clones, friendlyFireEnabled));
                                 }
                             }
                         }
@@ -5947,7 +6167,8 @@ void run(void*) {
                 }
                 if (pFireInput) {
                     fire_assisted_bullet(playerOrigin, player, protCurWpn, aimPos, protCombat.lastShotMs, tNow,
-                                         hasWpnGroup, hasShootIgnore, hasShootBullet);
+                                         hasWpnGroup, hasShootIgnore, hasShootBullet,
+                                         team_aim(target, player, clones, friendlyFireEnabled));
                 }
             } else if (!protCombat.holdFreeAim(tNow)) {
                 if (protCombat.wasAiming) {
@@ -6235,7 +6456,18 @@ void run(void*) {
                         continue;
                     }
                 } else if (!inVeh && canBoardAsPassenger && finite(cpos)) {
-                    const Ref vehicle = find_nearest_vehicle(cpos, kPassengerEntryRadius);
+                    Ref vehicle = find_nearest_vehicle(cpos, kPassengerEntryRadius);
+                    std::optional<int> preferredSeat;
+                    if (playerInVeh && valid(playerVehicle) && A::DOES_ENTITY_EXIST(playerVehicle)) {
+                        const Vec3 playerCarPos = A::GET_ENTITY_COORDS(playerVehicle, true);
+                        std::optional<float> otherDistanceSq;
+                        if (valid(vehicle) && !same(vehicle, playerVehicle))
+                            otherDistanceSq = dist_sq(cpos, A::GET_ENTITY_COORDS(vehicle, true));
+                        if (finite(playerCarPos) && prefer_protagonist_vehicle(dist_sq(cpos, playerCarPos), otherDistanceSq)) {
+                            preferredSeat = free_passenger_seat(playerVehicle, hasSeatFree, playerApproach, clones, c.actor, tNow);
+                            if (preferredSeat) vehicle = playerVehicle;
+                        }
+                    }
                     if (valid(vehicle)) {
                         // Never allow a clone to claim the driver seat if the protagonist or another clone is already
                         // driving or boarding this vehicle.
@@ -6252,7 +6484,7 @@ void run(void*) {
                                 }
                             }
                         }
-                        const auto seat = allyHasWheel
+                        const auto seat = preferredSeat ? preferredSeat : allyHasWheel
                             ? free_passenger_seat(vehicle, hasSeatFree, playerApproach, clones, c.actor, tNow)
                             : choose_vehicle_seat(vehicle, hasSeatFree, playerApproach, player, clones, c.actor, tNow);
                         if (!seat) {
@@ -6275,6 +6507,12 @@ void run(void*) {
                             if (valid(prevExclusive) && !same(prevExclusive, c.actor)) {
                                 exclusiveDriver.claim_driver(vehicle, c.actor);
                             }
+                        }
+                        if (hasVehicleLockStatus) {
+                            const auto lock = vehicle_entry_lock_actions(
+                                A::GET_VEHICLE_DOOR_LOCK_STATUS(vehicle), *seat, npcDriverInSeat);
+                            if (lock.unlock && hasSetVehicleLock) A::SET_VEHICLE_DOORS_LOCKED(vehicle, 1);
+                            if (lock.breakWindow && hasRemoveVehicleWindow) A::REMOVE_VEHICLE_WINDOW(vehicle, 0);
                         }
                         // Passengers and unoccupied-car disguised NPC clones seat directly so ambient AI
                         // cannot yank an ally or loop entering/exiting. When an NPC occupies the driver seat,
@@ -6355,7 +6593,9 @@ void run(void*) {
 
                         // Always keep a temp action alive (never let it expire while rolling or parked),
                         // otherwise ambient driver AI wakes up and yanks the car hard right toward the curb.
-                        // Action 1 applies only 0.2f light engine braking without touching steering 0x74D5E091.
+                        // Build 1794606036: action 1's update at RVA 0xACB0B0 writes light brake
+                        // (0.2) and only runs its steering helper if the constructor flag is set.
+                        // The TASK_VEHICLE_TEMP_ACTION native leaves that flag clear.
                         const bool holdIdle = c.usesNpcAppearance || same(playerVehicle, veh) ||
                             (boarding.pending() && same(boarding.driver, c.actor) && same(boarding.reserved.vehicle, veh));
                         const bool keepDriverIdle = refresh_driver_idle(holdIdle, action, c.lastVehActionMs, tNow);

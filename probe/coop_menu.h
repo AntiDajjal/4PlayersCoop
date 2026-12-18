@@ -2,6 +2,7 @@
 
 #include <shvi/vi_ui.hpp>
 #include "coop_health.h"
+#include "coop_phone.h"
 
 #include <array>
 #include <cmath>
@@ -22,7 +23,8 @@ enum class Operation {
     Create, Remove, RetryCleanup, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
-    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay, ToggleInfiniteAmmo
+    ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
+    ToggleInfiniteAmmo, CyclePhoneCamera
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -83,6 +85,7 @@ struct View {
     bool hasClones = false;
     bool cameraAvailable = false;
     bool cameraSelected = false;
+    coop_phone::Mode phoneCameraMode = coop_phone::Mode::Overlay;
     bool borrowingEnabled = true;
     bool aimAvailable = false;
     bool clonePickupsEnabled = true;
@@ -100,6 +103,7 @@ struct View {
         return protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
             clones == other.clones && hasClones == other.hasClones &&
             cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected &&
+            phoneCameraMode == other.phoneCameraMode &&
             borrowingEnabled == other.borrowingEnabled && aimAvailable == other.aimAvailable &&
             clonePickupsEnabled == other.clonePickupsEnabled &&
             sharePickupsEnabled == other.sharePickupsEnabled &&
@@ -262,6 +266,11 @@ public:
             .Tag(view.ammoDisplay ? "ON" : "OFF", view.ammoDisplay ? kTagOn : kTagMuted)
             .Hint("Show ammunition on the side HUD");
 
+        Button(root, "Phone (Dynamic Cam)", {Operation::CyclePhoneCamera})
+            .Tag(coop_phone::labels[static_cast<unsigned>(view.phoneCameraMode)],
+                 view.phoneCameraMode == coop_phone::Mode::Off ? kTagMuted : kTagOn)
+            .Hint("Cycle 2D Overlay / Pause Camera / Off");
+
         auto& weapons = menu_->AddPage("Weapons & pickups");
         root.Submenu("Weapons & pickups", weapons)
             .Tag(view.clonePickupsEnabled ? (view.sharePickupsEnabled ? "Team" : "Individual") : "Off",
@@ -366,7 +375,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
-        if (isRoot) { style.maxVisible = 14; style.itemHeight *= 12.f / 14.f; }
+        if (isRoot) { style.maxVisible = 15; style.itemHeight *= 12.f / 15.f; }
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -377,7 +386,7 @@ public:
         // Share the original root list height between rows and decorative captions.
         struct Group { int first; const char* caption; };
         constexpr Group groups[] = {
-            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {8, "G A M E P L A Y"}, {12, "A D V A N C E D"}
+            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {9, "G A M E P L A Y"}, {13, "A D V A N C E D"}
         };
         constexpr float groupHeight = 0.018f;
         constexpr float groupScale = 0.22f;

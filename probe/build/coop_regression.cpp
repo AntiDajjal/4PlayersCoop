@@ -655,7 +655,7 @@ void test_dead_clone() {
     view.hasClones = true;
     view.cameraAvailable = true;
     menu.Update(view);
-    for (int i = 0; i < 10; ++i) menu.Handle(Action::Down); // P2 -> Revive
+    for (int i = 0; i < 11; ++i) menu.Handle(Action::Down); // P2 -> Revive
     const auto mode = menu.Handle(Action::Select);
     expect(mode && mode->operation == coop_menu::Operation::ToggleCloneRevive,
            "The main menu must expose the Manual/Auto revive option.");
@@ -792,6 +792,9 @@ void test_friendly_fire_aim() {
                same(shotOwners[0], protagonist) && same(shotOwners[1], clone),
                "P1 and P2 must fire immediately and only repeat after the cooldown.");
     }
+    fire_assisted_bullet(originResolver, protagonist, weapon, {}, shot, 1600, false, false, true, true);
+    expect(shotOwners.size() == 5 && !valid(shotOwners.back()) && shotStart.x == 3.5f,
+           "Ownerless friendly fire must still fire from P1's muzzle.");
     equipped = 0;
     ProtagonistCombatState freeAim{};
     freeAim.wasAiming = true;
@@ -916,12 +919,174 @@ void test_friendly_fire_aim() {
     skinCandidates.clear();
 }
 
+void test_phone_camera() {
+    using namespace coop_phone;
+    using shvi::ui::Action;
+
+    CameraEligibility eligibility{true, false, true, true};
+    expect(eligibility.view(Mode::Overlay, false) == CameraView::Aerial, "The normal view allows Dynamic Camera with the phone closed.");
+    eligibility.normalView = false;
+    expect(eligibility.view(Mode::Overlay, true) == CameraView::Aerial, "An open overlay phone allows Dynamic Camera through a view transition.");
+    expect(eligibility.view(Mode::Overlay, false) == CameraView::Native, "A view transition with the phone closed releases the camera.");
+    expect(eligibility.view(Mode::Pause, true) == CameraView::Native && eligibility.view(Mode::Off, true) == CameraView::Native,
+           "Only Overlay mode can keep the camera without a normal view.");
+    eligibility.screenFadedIn = false;
+    expect(eligibility.view(Mode::Overlay, true) == CameraView::Native, "A screen fade releases the camera even with an open overlay phone.");
+    eligibility.screenFadedIn = true;
+    eligibility.ready = false;
+    expect(eligibility.view(Mode::Overlay, true) == CameraView::Native, "An open phone cannot bypass the other camera prerequisites.");
+
+    CameraPolicy camera;
+    auto decision = camera.update(Mode::Overlay, true, false, false, 0);
+    expect(!decision.overlay && !decision.pause, "Closing the phone leaves Dynamic Camera in control.");
+    decision = camera.update(Mode::Overlay, true, true, false, 0);
+    expect(decision.overlay && !decision.pause, "An open phone starts trying to capture before pausing.");
+    decision = camera.update(Mode::Overlay, true, true, false, 1000);
+    expect(decision.overlay && !decision.pause, "Wait the full capture startup interval.");
+    decision = camera.update(Mode::Overlay, true, true, true, 1001);
+    expect(decision.overlay && !decision.pause, "A fresh capture keeps Dynamic Camera active.");
+    decision = camera.update(Mode::Overlay, true, true, false, 4000);
+    expect(decision.overlay && !decision.pause, "A missing capture starts a new grace interval.");
+    decision = camera.update(Mode::Overlay, true, true, false, 5001);
+    expect(!decision.overlay && decision.pause, "A missing capture pauses Dynamic Camera.");
+    decision = camera.update(Mode::Overlay, true, true, true, 5200);
+    expect(!decision.overlay && decision.pause, "A capture from gameplay camera must not oscillate the camera.");
+    decision = camera.update(Mode::Overlay, true, false, false, 5300);
+    expect(!decision.overlay && !decision.pause, "Closing after a fallback resumes Dynamic Camera.");
+    decision = camera.update(Mode::Overlay, true, true, false, 5310);
+    expect(decision.overlay && !decision.pause, "Reopening retries the overlay.");
+    decision = camera.update(Mode::Overlay, false, true, false, 5500);
+    expect(!decision.overlay && !decision.pause, "A deselected camera leaves the normal phone visible.");
+    decision = camera.update(Mode::Pause, true, true, true, 5600);
+    expect(!decision.overlay && decision.pause, "Pause Camera pauses immediately even if a capture exists.");
+    decision = camera.update(Mode::Pause, true, false, false, 5700);
+    expect(!decision.overlay && !decision.pause, "Pause Camera resumes when the phone closes.");
+    decision = camera.update(Mode::Off, true, true, true, 5800);
+    expect(!decision.overlay && !decision.pause, "Off leaves Dynamic Camera in control with the phone open.");
+
+    CameraPolicy inCar;
+    const CameraEligibility chaseView{true, true, true, true};
+    expect(chaseView.view(Mode::Overlay, false) == CameraView::Native,
+           "A shared car uses the native chase camera while the phone is closed.");
+    const CameraEligibility phoneView{true, true, true, false};
+    const auto openView = phoneView.view(Mode::Overlay, true);
+    const bool eligibleWithPhone = openView != CameraView::Native;
+    decision = inCar.update(Mode::Overlay, eligibleWithPhone, true, false, 100);
+    expect(openView == CameraView::VehicleChase && decision.overlay && !decision.pause,
+           "Opening the overlay phone uses the captured chase view and starts capture immediately.");
+    decision = inCar.update(Mode::Overlay, eligibleWithPhone, true, false, 100 + kFallbackMs + 1);
+    expect(!decision.overlay && decision.pause, "A missing capture restores the native phone camera inside a shared car.");
+    decision = inCar.update(Mode::Overlay, eligibleWithPhone, true, true, 1200);
+    expect(!decision.overlay && decision.pause, "A delayed capture must not switch the camera back during fallback.");
+    const auto closedView = phoneView.view(Mode::Overlay, false);
+    decision = inCar.update(Mode::Overlay, closedView != CameraView::Native, false, false, 1300);
+    expect(closedView == CameraView::Native &&
+           !decision.overlay && !decision.pause, "Closing the phone restores the shared-vehicle pause immediately.");
+    decision = inCar.update(Mode::Overlay, eligibleWithPhone, true, true, 1400);
+    expect(decision.overlay && !decision.pause, "Reopening the phone retries the overlay in the same car.");
+    for (const auto mode : {Mode::Pause, Mode::Off}) {
+        expect(chaseView.view(mode, true) == CameraView::Native,
+               "Pause and Off keep the native driving camera even when the phone opens.");
+    }
+
+    const Vec3 north{0, 1, 0.1f}, east{1, 0, 0.1f};
+    const auto pose = VehicleChasePose::capture({10, 20, 3}, north, {12, 14, 5}, {-0.2f, 0.1f, 0.3f}, 62.0f);
+    const auto near = [](float a, float b) { return std::abs(a - b) < 0.001f; };
+    expect(pose && near(pose->back, 6) && near(pose->right, 2) && near(pose->height, 2) &&
+           near(pose->relativeYaw, 0.3f) && pose->lookAheadHeight < 0,
+           "Capture keeps the chase offset, yaw and downward pitch relative to the vehicle.");
+    const auto initial = pose ? pose->track({10, 20, 3}, north) : std::nullopt;
+    const auto turned = pose ? pose->track({30, 40, 4}, east) : std::nullopt;
+    expect(initial && turned && near(initial->pose[3][0], 12) && near(initial->pose[3][1], 14) &&
+           near(turned->pose[3][0], 24) && near(turned->pose[3][1], 38) && near(turned->pose[3][2], 6) &&
+           near(turned->pose[1][0], initial->pose[1][1]) && near(turned->pose[1][1], -initial->pose[1][0]) &&
+           near(turned->pose[1][2], std::sin(-0.2f)) && turned->fovDegrees == 62.0f,
+           "The chase view follows translation and heading changes without changing pitch or FOV.");
+    expect(!VehicleChasePose::capture({}, {0, 0, 1}, {}, {}, 62.0f),
+           "A vehicle with no horizontal heading cannot produce a chase pose.");
+    expect(!VehicleChasePose::capture({}, north, {0, -3.49f, 4}, {}, 62.0f) &&
+           VehicleChasePose::capture({}, north, {0, -3.5f, 4}, {}, 62.0f).has_value(),
+           "Reject the phone zoom inside 3.5 horizontal meters and accept the boundary.");
+    if (initial) {
+        auto predicted = *initial;
+        extrapolate_coop_camera(predicted, 0.05f);
+        expect(predicted.pose[3][0] == initial->pose[3][0] && predicted.pose[3][1] == initial->pose[3][1],
+               "A stationary camera keeps its published position.");
+        predicted.velocity[0] = 30.0f;
+        predicted.velocity[1] = -10.0f;
+        predicted.velocity[2] = 2.0f;
+        extrapolate_coop_camera(predicted, -0.02f);
+        expect(predicted.pose[3][0] == initial->pose[3][0], "A frame cannot extrapolate backward.");
+        extrapolate_coop_camera(predicted, 0.025f);
+        expect(near(predicted.pose[3][0], initial->pose[3][0] + 0.75f) &&
+               near(predicted.pose[3][1], initial->pose[3][1] - 0.25f),
+               "A render frame advances the chase pose by world velocity.");
+        predicted.pose[3][0] = initial->pose[3][0];
+        predicted.pose[3][1] = initial->pose[3][1];
+        predicted.pose[3][2] = initial->pose[3][2];
+        extrapolate_coop_camera(predicted, 0.2f);
+        expect(near(predicted.pose[3][0], initial->pose[3][0] + 1.5f) &&
+               near(predicted.pose[3][1], initial->pose[3][1] - 0.5f) &&
+               near(predicted.pose[3][2], initial->pose[3][2] + 0.1f) &&
+               predicted.pose[3][3] == 1.0f && predicted.fovDegrees == initial->fovDegrees,
+               "Chase extrapolation clamps to 50 ms while preserving FOV and pose layout.");
+    }
+
+    const auto dir = std::filesystem::current_path() / ("phone-regression-" + std::to_string(now_ms()));
+    expect(std::filesystem::create_directory(dir), "Create isolated phone preferences.");
+    const auto path = dir / "coop.ini";
+    const auto load = [&] { return parse(load_coop_setting(path, setting)); };
+    expect(load() == Mode::Overlay && parse("invalid") == Mode::Overlay, "Overlay is the default phone mode.");
+    std::ofstream(path) << "friendly_fire = on\n";
+    coop_menu::View view{};
+    view.cameraAvailable = view.hasClones = true;
+    coop_menu::Menu menu;
+    menu.Update(view);
+    menu.Handle(Action::Open);
+    for (int i = 0; i < 8; ++i) menu.Handle(Action::Down);
+    for (const auto mode : {Mode::Overlay, Mode::Pause, Mode::Off}) {
+        const auto layout = menu.Layout();
+        const auto index = static_cast<unsigned>(mode);
+        expect(view.phoneCameraMode == mode && std::any_of(layout.begin(), layout.end(), [&](const auto& item) {
+            return item.text == labels[index];
+        }), "Phone camera mode appears in the menu.");
+        const auto command = menu.Handle(Action::Select);
+        expect(command && command->operation == coop_menu::Operation::CyclePhoneCamera, "Select cycles phone camera modes.");
+        view.phoneCameraMode = next(mode);
+        menu.Update(view);
+        expect(save_coop_setting(path, setting, keys[static_cast<unsigned>(view.phoneCameraMode)]) &&
+               load() == view.phoneCameraMode && coop_setting_is(path, "friendly_fire", "on"),
+               "All phone camera modes round-trip with existing settings.");
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
+void test_parked_car_locks() {
+    expect(prefer_protagonist_vehicle(100.0f, std::nullopt) &&
+           prefer_protagonist_vehicle(64.0f, 9.1f) &&
+           !prefer_protagonist_vehicle(64.0f, 9.0f) &&
+           !prefer_protagonist_vehicle(100.1f, std::nullopt),
+           "Prefer the shared car within 10 meters unless another car is within 3 meters.");
+    for (int status : {0, 1, 2, 3, 7, 10}) {
+        const auto parked = vehicle_entry_lock_actions(status, kDriverSeat, false);
+        const auto carjack = vehicle_entry_lock_actions(status, kDriverSeat, true);
+        const auto passenger = vehicle_entry_lock_actions(status, 0, false);
+        const bool locked = status != 0 && status != 1;
+        expect(parked.unlock == locked && carjack.unlock == locked && passenger.unlock == locked,
+               "A clone can unlock any locked car from either seat.");
+        expect(parked.breakWindow == (status == 2 || status == 7) && !carjack.breakWindow && !passenger.breakWindow,
+               "Only locked, parked driver entry should break the front-left window.");
+    }
+}
+
 void test_main_menu_layout() {
     using namespace shvi::ui;
     using coop_menu::Operation;
-    const std::array<const char*, 14> labels{
+    const std::array<const char*, 15> labels{
         "P1", "P2", "P3", "P4", "Reunite team", "Dynamic camera", "Health Bars", "Ammo Display",
-        "Weapons & pickups", "Friendly Fire", "Infinite Ammo", "P2-P4 Revive", "Appearance borrowing", "Testing"};
+        "Phone (Dynamic Cam)", "Weapons & pickups", "Friendly Fire", "Infinite Ammo", "P2-P4 Revive",
+        "Appearance borrowing", "Testing"};
     for (int clones = 0; clones <= 3; ++clones) {
         coop_menu::View view{};
         view.hasClones = clones != 0;
@@ -930,14 +1095,14 @@ void test_main_menu_layout() {
         coop_menu::Menu menu;
         menu.Update(view);
         menu.Handle(Action::Open);
-        const int total = clones ? 14 : 12;
+        const int total = clones ? 15 : 13;
         auto checkPosition = [&](int n) {
             const auto layout = menu.Layout();
             const auto count = std::to_string(n) + " / " + std::to_string(total);
             expect(std::any_of(layout.begin(), layout.end(), [&](const auto& cmd) { return cmd.text == count; }),
                    "Root counter must track selectable rows only.");
             constexpr const char* headings[]{"P L A Y E R S", "D I S P L A Y", "G A M E P L A Y", "A D V A N C E D"};
-            constexpr int starts[]{0, 5, 8, 12};
+            constexpr int starts[]{0, 5, 9, 13};
             int captions = 0, segments = 0, individual = 0;
             bool footer = false;
             for (const auto& cmd : layout) {
@@ -955,11 +1120,11 @@ void test_main_menu_layout() {
                 if (cmd.color != Color{255, 255, 255, 76}) continue;
                 const int group = segments / 2;
                 expect(group < 4 && cmd.w > 0 && std::abs(cmd.h - 0.0018f) < 0.000001f &&
-                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.444f / 14) + group * 0.018f)) < 0.00001f,
+                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.444f / 15) + group * 0.018f)) < 0.00001f,
                        "Split dividers must precede the correct rows.");
                 ++segments;
             }
-            expect(individual >= 8 && individual <= 10, "Only selection may hide individual dividers.");
+            expect(individual >= 9 && individual <= 11, "Only selection may hide individual dividers.");
             expect(captions == 4 && segments == 8 && footer, "Headings must fit inside the original list height.");
         };
         if (clones) {
@@ -977,18 +1142,19 @@ void test_main_menu_layout() {
         checkPosition(total);
         menu.Handle(keys.Map(vk::Down));
         int position = 0;
-        for (int i = 0; i < 14; ++i) {
+        for (int i = 0; i < static_cast<int>(labels.size()); ++i) {
             if (!clones && (i == 4 || i == 5)) continue;
             checkPosition(++position);
             const auto command = menu.Handle(keys.Map(vk::Return));
-            if (i == 4 || i == 5 || i == 6 || i == 7 || i == 9 || i == 10 || i == 11) {
+            if (i == 4 || i == 5 || i == 6 || i == 7 || i == 8 || i == 10 || i == 11 || i == 12) {
                 const auto expected = i == 4 ? Operation::Reunite : i == 5 ? Operation::Camera :
                     i == 6 ? Operation::CycleHealthBars : i == 7 ? Operation::ToggleAmmoDisplay :
-                    i == 9 ? Operation::ToggleFriendlyFire : i == 10 ? Operation::ToggleInfiniteAmmo :
+                    i == 8 ? Operation::CyclePhoneCamera : i == 10 ? Operation::ToggleFriendlyFire :
+                    i == 11 ? Operation::ToggleInfiniteAmmo :
                     Operation::ToggleCloneRevive;
                 expect(command && command->operation == expected, "Root action must match the selected label.");
             } else {
-                expect(!command && menu.IsOnTestingPage() == (i == 13), "Only Testing enables live control.");
+                expect(!command && menu.IsOnTestingPage() == (i == 14), "Only Testing enables live control.");
                 view.cameraSelected = !view.cameraSelected;
                 menu.Update(view);
                 const auto page = menu.Layout();
@@ -1028,7 +1194,7 @@ void test_solo_camera_and_testing() {
     view.clones[1].state = coop_menu::SlotState::Active;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 13; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 14; ++i) menu.Handle(Action::Down);
     menu.Handle(Action::Select);
     menu.Handle(Action::Down);
     const auto control = menu.Handle(Action::Select);
@@ -1060,7 +1226,7 @@ void test_friendly_fire_menu() {
     view.cameraAvailable = true;
     menu.Update(view);
     menu.Handle(Action::Open);
-    for (int i = 0; i < 9; ++i) menu.Handle(Action::Down);
+    for (int i = 0; i < 10; ++i) menu.Handle(Action::Down);
     const auto shows = [&](std::string_view text) {
         const auto layout = menu.Layout();
         return std::any_of(layout.begin(), layout.end(), [text](const auto& cmd) { return cmd.text == text; });
@@ -1928,10 +2094,12 @@ int main(int argc, char** argv) {
     test_friendly_fire_aim();
     test_team_aim_pose();
     test_friendly_fire_menu();
+    test_phone_camera();
     test_health_bars();
     test_ammo();
     test_main_menu_layout();
     test_solo_camera_and_testing();
+    test_parked_car_locks();
     test_slow_clone_creation(0, 0.0f);
     test_slow_clone_creation(1, -1.6f);
     test_slow_clone_creation(2, 1.6f);

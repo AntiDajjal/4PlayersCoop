@@ -2,6 +2,20 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.2]
+
+### Added
+
+- **2D Phone Overlay in Dynamic Camera (`coop_phone_bridge.inl`)**: captures GTA VI's live `512×1024` cellphone render target in D3D12 and renders it as a crisp 2D picture-in-picture overlay (with 2×2 RGSS supersampling, rounded bezel, and UNORM + HDR/scRGB support) in the bottom-right corner while Dynamic Camera stays active, plus automatic fallback to pausing Dynamic Camera if no capture arrives.
+- **In-vehicle 2D phone chase view**: when P1 opens the phone inside a shared vehicle in `2D Overlay` mode, holds the vehicle's chase camera pose (with render-frame velocity extrapolation) and displays the 2D phone overlay so the driver can keep driving without GTA VI switching to first-person phone view.
+- **Menu setting `Phone (Dynamic Cam)`**: persisted in `coop.ini` (`phone_camera_mode`) with `2D Overlay` (default), `Pause Camera`, and `Off` modes.
+
+### Fixed
+
+- **P2–P4 breaking into parked cars**: secondary players now unlock locked parked vehicles (`GET_VEHICLE_DOOR_LOCK_STATUS` / `SET_VEHICLE_DOORS_LOCKED`) and remove the driver-side window (`REMOVE_VEHICLE_WINDOW`) when entering unoccupied locked cars instead of failing to open them.
+- **P2–P4 boarding P1's vehicle**: prioritizes an available passenger seat in the protagonist's vehicle within 10 m unless another car is right next to the clone (< 3 m).
+- **Morality / crime penalties in PvP**: disables wanted-level escalation on the shared player relationship group (`SET_RELATIONSHIP_GROUP_AFFECTS_WANTED_LEVEL`), omits P1 as bullet owner on assisted shots targeting allied clones with Friendly Fire enabled, and suppresses crime triggers during close-range clone combat (`SUPPRESS_CRIME_THIS_FRAME`).
+
 ## [2.0.1]
 
 ### Fixed
