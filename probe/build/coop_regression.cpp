@@ -14,20 +14,23 @@ std::vector<bool> aimTransitions;
 bool freeAimConfirmed = false;
 Ref animal{};
 std::vector<Ref> shotOwners;
-Vec3 shotStart{};
+Vec3 shotStart{}, shotEnd{};
+Ref bulletIgnored{};
 int muzzleIndex = 4;
-int spineIndex = 6, poseReads = 0, indexReads = 0;
+int spineIndex = 6, headIndex = 8, poseReads = 0, indexReads = 0;
+Vec3 headPosition{};
 Vec3 spinePosition{};
 int passengers = 3;
 int unavailableSeat = -2;
 Ref deadPed{};
-int ammoReads = 0, ammoWrites = 0, stock = 0;
+int ammoReads = 0, ammoWrites = 0, stock = 0, reloadCalls = 0;
 int triggerCalls = 0;
 bool targetHit = false;
 int targetHealth = 100;
 bool debitTrigger = false, failTrigger = false;
 bool debitRay = false, reloading = false, failAmmoRead = false;
-std::uint32_t equipped = 0;
+std::uint32_t equipped = 0, vehicleWeapon = 0, bestWeapon = 0, activeMockCollection = 0;
+std::vector<std::pair<Ref, Ref>> pedVehicles;
 Ref ammoOwner{};
 int healthReads = 0, maxReads = 0;
 
@@ -90,9 +93,19 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
-    if (hash == shvi_engine_hash("GET_CURRENT_PED_WEAPON") && equipped) {
+    if (hash == shvi_engine_hash("GET_CURRENT_PED_WEAPON")) {
         *reinterpret_cast<std::uint32_t*>(args.at(2)) = equipped;
-        result[0] = 1;
+        result[0] = equipped != 0;
+    } else if (hash == shvi_engine_hash("GET_CURRENT_PED_VEHICLE_WEAPON")) {
+        *reinterpret_cast<std::uint32_t*>(args.at(2)) = vehicleWeapon;
+        result[0] = vehicleWeapon != 0;
+    } else if (hash == shvi_engine_hash("GET_BEST_PED_WEAPON")) {
+        result[0] = bestWeapon;
+    } else if (hash == shvi_engine_hash("_GIVE_WEAPON_COLLECTION_TO_PED")) {
+        activeMockCollection = static_cast<std::uint32_t>(args.at(2));
+        equipped = 0;
+    } else if (hash == shvi_engine_hash("SET_CURRENT_PED_WEAPON")) {
+        equipped = static_cast<std::uint32_t>(args.at(2));
     } else if (hash == shvi_engine_hash("_GET_CURRENT_PED_WEAPON_AMMO_TYPE")) {
         result[0] = 42;
     } else if (hash == shvi_engine_hash("GET_PED_AMMO_TYPE_FROM_WEAPON")) {
@@ -107,6 +120,7 @@ std::uint64_t* native_call() {
     } else if (hash == shvi_engine_hash("IS_PED_RELOADING")) {
         result[0] = reloading;
     } else if (hash == shvi_engine_hash("MAKE_PED_RELOAD")) {
+        ++reloadCalls;
         result[0] = 1;
     } else if (hash == shvi_engine_hash("GET_MAX_AMMO_IN_CLIP")) {
         result[0] = 2;
@@ -138,8 +152,11 @@ std::uint64_t* native_call() {
     } else if (hash == shvi_engine_hash("IS_PED_SHOOTING")) {
         result[0] = debitTrigger;
     } else if (hash == shvi_engine_hash("SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY")) {
-        if (args.at(4) != 35 || args.at(7) != args.at(12) || args.at(8) != args.at(13)) std::abort();
+        if (args.at(4) != 35) std::abort();
         shotOwners.push_back({args.at(7), args.at(8)});
+        bulletIgnored = {args.at(12), args.at(13)};
+        std::memcpy(&shotStart, args.data(), sizeof(shotStart));
+        std::memcpy(&shotEnd, args.data() + 2, sizeof(shotEnd));
     } else if (hash == shvi_engine_hash("SHOOT_SINGLE_BULLET_BETWEEN_COORDS")) {
         if (debitRay && stock) --stock;
         shotOwners.push_back({args.at(7), args.at(8)});
@@ -154,11 +171,16 @@ std::uint64_t* native_call() {
             result[0] = spineIndex;
             return result;
         }
+        if (static_cast<std::uint32_t>(args.at(2)) == joaat("skel_head")) {
+            result[0] = headIndex;
+            return result;
+        }
         result[0] = args.at(0) == 700 ? muzzleIndex : 5;
     } else if (hash == shvi_engine_hash("GET_WORLD_POSITION_OF_ENTITY_BONE")) {
         ++poseReads;
         Vec3 point{3.5f, 0.1f, args.at(2) == 4 ? 0.75f : 0.5f};
         if (args.at(2) == spineIndex) point = spinePosition;
+        if (args.at(2) == headIndex) point = headPosition;
         std::memcpy(result, &point, sizeof(point));
     } else if (hash == shvi_engine_hash("VI_COOP_OVERLAY_READY")) {
         result[0] = overlayDrawing;
@@ -221,11 +243,37 @@ std::uint64_t* native_call() {
     } else if (hash == shvi_engine_hash("GET_ENTITY_COORDS")) {
         const Vec3 position{static_cast<float>(args.at(1)), 0, 0};
         std::memcpy(result, &position, sizeof(position));
+    } else if (hash == shvi_engine_hash("GET_SCREEN_COORD_FROM_WORLD_COORD")) {
+        float x = 0.0f;
+        std::memcpy(&x, args.data(), sizeof(x));
+        *reinterpret_cast<float*>(args.at(2)) = x < 10.0f ? 0.85f - x / 10.0f : 1.1f;
+        *reinterpret_cast<float*>(args.at(3)) = 0.5f;
+        result[0] = 1;
     } else if (hash == shvi_engine_hash("GET_ENTITY_FORWARD_VECTOR")) {
         const Vec3 forward{1, 0, 0};
         std::memcpy(result, &forward, sizeof(forward));
-    } else if (hash == shvi_engine_hash("GET_ENTITY_HEADING") || hash == shvi_engine_hash("GET_VEHICLE_PED_IS_USING")) {
+    } else if (hash == shvi_engine_hash("GET_ENTITY_HEADING")) {
         return result;
+    } else if (hash == shvi_engine_hash("IS_PED_IN_ANY_VEHICLE")) {
+        const Ref ped{args.at(0), args.at(1)};
+        result[0] = std::any_of(pedVehicles.begin(), pedVehicles.end(), [&](const auto& entry) {
+            return same(entry.first, ped) && valid(entry.second);
+        });
+    } else if (hash == shvi_engine_hash("GET_VEHICLE_PED_IS_USING")) {
+        const Ref ped{args.at(0), args.at(1)};
+        for (const auto& [actor, vehicle] : pedVehicles) {
+            if (same(actor, ped)) {
+                result[0] = vehicle.lo;
+                result[1] = vehicle.hi;
+                break;
+            }
+        }
+    } else if (hash == shvi_engine_hash("GET_MODEL_DIMENSIONS")) {
+        *reinterpret_cast<Vec3*>(args.at(1)) = {-2.0f, -1.0f, -0.5f};
+        *reinterpret_cast<Vec3*>(args.at(2)) = {2.0f, 1.0f, 1.0f};
+    } else if (hash == shvi_engine_hash("GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS")) {
+        result[0] = args.at(2);
+        result[1] = args.at(3);
     } else if (hash == shvi_engine_hash("GET_ENTITY_MODEL")) {
         result[0] = 42;
     } else if (hash == shvi_engine_hash("IS_ENTITY_DEAD")) {
@@ -708,7 +756,7 @@ void test_team_aim_pose() {
         float dx = 0, dy = 0;
         Vec3 previous{};
         for (float height : {0.25f, 0.05f, -0.25f, 0.25f}) {
-            TeamAimFrame frame{true};
+            PedAimFrame frame{true};
             spineIndex = spineIndex == 6 ? 7 : 6;
             spinePosition = {static_cast<float>(target.hi) + height, -height, height};
             expect(same(update_aim_lock(lock, held, self, origin, 0, 0, 1, 0, 0, 1,
@@ -733,16 +781,41 @@ void test_team_aim_pose() {
     indexReads = poseReads = 0;
     expect(!aim_task_moved({0, 0, 0.05f}, {}, true) && !aim_task_moved({0, 0, 0.5f}, {}, false),
            "Ignore small animation changes and preserve NPC task cadence.");
-    expect(TeamAimFrame{false}.resolve(players[0]).z == 0.25f &&
-           npc_aim_point(players[1], true).z == 0.25f && !indexReads && !poseReads,
-           "Missing natives and NPCs must preserve legacy behavior without bone queries.");
-    spineIndex = -1;
-    expect(TeamAimFrame{true}.resolve(players[0]).z == 0.25f && poseReads == 1,
-           "Skip an invalid spine index and use the midpoint to the head.");
+    expect(PedAimFrame{false}.resolve(players[0]).z == 0.25f && !indexReads && !poseReads,
+           "Missing bone natives retain the human fallback height.");
+    const Ref npc{201, 8};
+    spinePosition = {8.2f, 0.1f, -0.18f};
+    PedAimFrame humanNpcFrame{true, true};
+    expect(dist_sq(humanNpcFrame.resolve(npc), spinePosition) == 0 &&
+           dist_sq(humanNpcFrame.resolve(npc), spinePosition) == 0 && poseReads == 1,
+           "A prone human NPC uses the same cached torso for shooting and the reticle.");
+    animal = npc;
+    indexReads = poseReads = 0;
+    expect(PedAimFrame{true, true}.resolve(npc).z == 0.0f && !indexReads && !poseReads,
+           "An animal uses its entity position without human bone queries.");
+    animal = {};
+    headPosition = {8.1f, 0.05f, 0.70f};
+    pedVehicles = {{npc, {301, 0}}};
+    indexReads = poseReads = 0;
+    PedAimFrame seatedFrame{true, true, true};
+    expect(dist_sq(seatedFrame.resolve(npc), headPosition) == 0 &&
+           dist_sq(seatedFrame.resolve(npc), headPosition) == 0 && indexReads == 1 && poseReads == 1,
+           "Seated humans use the cached head point for both the reticle and shot.");
+    headIndex = -1;
+    const Vec3 raisedTorso{spinePosition.x, spinePosition.y, spinePosition.z + 0.26f};
+    expect(dist_sq(PedAimFrame{true, true, true}.resolve(npc), raisedTorso) == 0,
+           "A missing seated head bone falls back to the torso plus 0.26 m.");
+    headIndex = 8;
+    headPosition = {};
+    expect(dist_sq(PedAimFrame{true, true, true}.resolve(npc), raisedTorso) == 0,
+           "An invalid seated head sample falls back to the raised torso.");
+    pedVehicles.clear();
+    expect(dist_sq(PedAimFrame{true, true, true}.resolve(npc), spinePosition) == 0,
+           "An on-foot NPC still uses the unmodified torso point.");
     spineIndex = 6;
     for (Vec3 bad : {Vec3{}, Vec3{99, 0, 0}, Vec3{9, 0, NAN}}) {
         spinePosition = bad;
-        expect(TeamAimFrame{true}.resolve(players[1]).z == 0.25f,
+        expect(PedAimFrame{true}.resolve(players[1]).z == 0.25f,
                "Reject invalid or distant rig samples.");
     }
 }
@@ -1002,6 +1075,22 @@ void test_phone_camera() {
            near(turned->pose[1][0], initial->pose[1][1]) && near(turned->pose[1][1], -initial->pose[1][0]) &&
            near(turned->pose[1][2], std::sin(-0.2f)) && turned->fovDegrees == 62.0f,
            "The chase view follows translation and heading changes without changing pitch or FOV.");
+    auto orbit = *pose;
+    orbit.update_orbit(1.0f, -1.0f, 0.10f, true, false);
+    const auto offCenter = orbit.track({10, 20, 3}, north);
+    expect(offCenter && !near(offCenter->pose[3][0], initial->pose[3][0]) &&
+           !near(offCenter->pose[3][2], initial->pose[3][2]) && offCenter->fovDegrees == initial->fovDegrees,
+           "The driver can orbit in yaw and pitch while the chase view retains its FOV.");
+    const float parkedYaw = orbit.orbitYaw;
+    orbit.update_orbit(0.0f, 0.0f, 0.10f, false, false);
+    expect(near(orbit.orbitYaw, parkedYaw), "A parked vehicle holds the driver's orbit.");
+    for (int i = 0; i < 45; ++i) orbit.update_orbit(0.0f, 0.0f, 0.10f, true, false);
+    expect(std::abs(orbit.orbitYaw) < 0.01f && std::abs(orbit.orbitPitch) < 0.01f,
+           "An idle stick gradually recenters the chase view on the moving vehicle.");
+    for (int i = 0; i < 10; ++i) orbit.update_orbit(0.0f, 0.0f, 0.10f, true, true);
+    const auto rear = orbit.track({10, 20, 3}, north);
+    expect(rear && rear->pose[3][1] > 20 && rear->pose[1][1] < 0,
+           "Look Behind brings the camera in front of the vehicle and faces backward.");
     expect(!VehicleChasePose::capture({}, {0, 0, 1}, {}, {}, 62.0f),
            "A vehicle with no horizontal heading cannot produce a chase pose.");
     expect(!VehicleChasePose::capture({}, north, {0, -3.49f, 4}, {}, 62.0f) &&
@@ -1062,6 +1151,204 @@ void test_phone_camera() {
     std::filesystem::remove(dir);
 }
 
+void test_controller_shortcuts() {
+    using namespace coop_shortcuts;
+    const std::array<std::uint16_t, 5> xbox{
+        kXInputLeftShoulder | kXInputDpadLeft, kXInputRightShoulder | kXInputDpadLeft,
+        kXInputLeftShoulder | kXInputDpadDown, kXInputRightShoulder | kXInputRightThumb,
+        kXInputLeftThumb | kXInputRightThumb
+    };
+    const unsigned psButtons[]{1u << 4, 1u << 5, 1u << 4, (1u << 5) | (1u << 11), (1u << 10) | (1u << 11)};
+    const unsigned psPov[]{27000, 27000, 18000, 0xffff, 0xffff};
+    const auto dir = std::filesystem::current_path() / ("shortcuts-regression-" + std::to_string(now_ms()));
+    expect(std::filesystem::create_directory(dir), "Create isolated shortcut preferences.");
+    const auto path = dir / "coop.ini";
+    std::ofstream(path) << "friendly_fire = on\n";
+    expect(parse(load_coop_setting(path, setting)) == Menu::LbLeft && parse("invalid") == Menu::LbLeft,
+           "Missing and invalid menu shortcut settings use LB/L1 + D-pad Left.");
+    auto mode = Menu::LbLeft;
+    for (std::size_t i = 0; i < presets.size(); ++i, mode = next(mode)) {
+        expect(save_coop_setting(path, setting, preset(mode).key) &&
+               parse(load_coop_setting(path, setting)) == mode && coop_setting_is(path, "friendly_fire", "on"),
+               "Every shortcut round-trips without changing unrelated settings.");
+        for (std::size_t j = 0; j < xbox.size(); ++j) {
+            XInputState pads[4]{};
+            const bool connected[4]{true};
+            WinMmPadInfo winmm[kMaxWinMmPads]{};
+            pads[0].Gamepad.wButtons = xbox[j];
+            GamepadMenuPoller xboxPoll;
+            expect(xboxPoll.poll(pads, connected, winmm, 1000, true, mode).toggleMenu == (i == j) &&
+                   !xboxPoll.poll(pads, connected, winmm, 1050, true, mode).toggleMenu,
+                   "Only the selected Xbox combo toggles the menu, on its rising edge.");
+            const bool none[4]{};
+            winmm[0].connected = true;
+            winmm[0].state.dwButtons = psButtons[j];
+            winmm[0].state.dwPOV = psPov[j];
+            GamepadMenuPoller psPoll;
+            expect(psPoll.poll(pads, none, winmm, 1000, true, mode).toggleMenu == (i == j) &&
+                   !psPoll.poll(pads, none, winmm, 1050, true, mode).toggleMenu,
+                   "Only the selected PlayStation combo toggles the menu, on its rising edge.");
+        }
+        for (const bool usePs : {false, true}) {
+            XInputState pads[4]{};
+            const bool connected[4]{!usePs};
+            WinMmPadInfo winmm[kMaxWinMmPads]{};
+            winmm[0].connected = usePs;
+            winmm[0].state.dwPOV = 27000;
+            pads[0].Gamepad.wButtons = kXInputLeftShoulder | kXInputRightThumb | xbox[std::min(i, xbox.size() - 1)];
+            winmm[0].state.dwButtons = (1u << 4) | (1u << 11) | psButtons[std::min(i, xbox.size() - 1)];
+            GamepadMenuPoller poller;
+            const auto ev = poller.poll(pads, connected, winmm, 1000, true, mode);
+            expect(ev.toggleCamera && !ev.toggleMenu &&
+                   !poller.poll(pads, connected, winmm, 1050, true, mode).toggleCamera,
+                   "LB/L1 + R3 toggles only the camera and only on the rising edge.");
+            const auto buttons = device_shortcuts(usePs ? InputDevice::Joy0 : InputDevice::Pad0, pads, connected, winmm);
+            expect(!buttons.shoulder_available(mode) && !buttons.look_behind(),
+                   "The camera combo suppresses driver shooting and Look Behind.");
+        }
+    }
+    const auto lb = shortcut_buttons(kXInputLeftShoulder);
+    const auto r3 = shortcut_buttons(kXInputRightThumb);
+    const auto menu = shortcut_buttons(static_cast<std::uint16_t>(kXInputLeftShoulder | kXInputDpadLeft));
+    expect(mode == Menu::LbLeft && lb.shoulder_available(mode) && !menu.shoulder_available(mode) && r3.look_behind(),
+           "On the default preset, LB shoots, LB + Left opens the menu and R3 looks behind.");
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
+void test_vehicle_combat() {
+    using coop_shortcuts::driver_combat;
+    using coop_shortcuts::Menu;
+    const auto input = [](std::uint16_t keys) {
+        return driver_combat(shortcut_buttons(keys), Menu::LbLeft, false, false, false,
+                             (keys & (kXInputRightShoulder | kXInputA)) != 0, true);
+    };
+    const auto aim = input(kXInputLeftShoulder);
+    const auto rb = input(kXInputLeftShoulder | kXInputRightShoulder);
+    const auto b = input(kXInputLeftShoulder | kXInputB | kXInputA);
+    expect(aim.aim && !aim.fire && rb.aim && rb.fire && !rb.handbrake &&
+           b.fire && b.handbrake && input(kXInputRightShoulder).handbrake,
+           "LB aims, LB+RB/B fires, and handbrake uses A while aiming.");
+    JoyInfoEx sony{};
+    sony.dwButtons = (1u << 4) | (1u << 2);
+    sony.dwPOV = 0xFFFF;
+    expect(driver_combat(shortcut_buttons(sony), Menu::LbLeft, false, false, false, false, true).fire,
+           "PlayStation L1+Circle fires.");
+    expect(!input(kXInputLeftShoulder | kXInputDpadLeft).aim &&
+           !input(kXInputLeftShoulder | kXInputRightThumb | kXInputRightShoulder).fire,
+           "The menu and camera combos do not shoot.");
+    const auto rmb = driver_combat({}, Menu::LbLeft, true, true, false, false, true);
+    const auto lmb = driver_combat({}, Menu::LbLeft, true, false, true, true, true);
+    expect(rmb.aim && !rmb.fire && !lmb.aim && lmb.fire && lmb.handbrake,
+           "Keyboard aim, fire and handbrake are independent.");
+
+    const Ref player{90, 0}, ownCar{91, 0}, otherCar{93, 0};
+    const Ref cabin{51, 1}, driver{52, 3}, pedestrian{53, 6};
+    skinCandidates = {cabin, driver, pedestrian};
+    pedVehicles = {{cabin, ownCar}, {driver, otherCar}};
+    Ref lock = cabin;
+    bool held = false;
+    float dx = 0, dy = 0;
+    expect(same(update_aim_lock(lock, held, player, {}, 0, 0, 1, 0, 0, 1, 45,
+                    player, {}, false, false, true, false, dx, dy, 0, ownCar), pedestrian),
+           "A cabin lock is cleared and a nearby pedestrian outranks a nearby vehicle occupant.");
+    expect(same(update_aim_lock(lock, held, player, {}, 0, 0, 1, 0, 1, 0, 45,
+                    player, {}, false, false, true, false, dx, dy, 1, ownCar), driver),
+           "Directional switching reaches another vehicle while skipping the shooter's vehicle.");
+    const Ref leftPed{54, 7}, offScreen{55, 11};
+    skinCandidates = {offScreen, driver, leftPed, cabin, pedestrian};
+    lock = driver;
+    expect(same(update_aim_lock(lock, held, player, {}, 0, 0, 1, 0, 1, 0, 45,
+                    player, {}, false, false, true, false, dx, dy, 1, ownCar, true), leftPed),
+           "Screen-space switching starts at the leftmost visible pedestrian, ignoring car occupants.");
+    expect(same(update_aim_lock(lock, held, player, {}, 0.9f, 0, 1, 0, 1, 0, 45,
+                    player, {}, false, false, true, false, dx, dy, 0, ownCar, true), pedestrian),
+           "A right-stick flick selects the next pedestrian in projected screen order.");
+    expect(same(update_aim_lock(lock, held, player, {}, 0.9f, 0, 1, 0, 1, 0, 45,
+                    player, {}, false, false, true, false, dx, dy, 0, ownCar, true), pedestrian),
+           "A held stick preserves the choice instead of cycling or reacquiring the car occupant.");
+    pedVehicles.clear();
+    skinCandidates.clear();
+    emit_bullet_ray(player, joaat("WEAPON_PISTOL"), {0, 0, 0.5f}, {8, 0, 0.5f},
+                    true, false, true, true, ownCar);
+    expect(same(bulletIgnored, ownCar) && !valid(shotOwners.back()) &&
+           std::abs(shotStart.x - 2.10f) < 0.001f && shotEnd.x == 8.0f,
+           "A seated shot starts outside the bodywork, ignores the car, and ends at the selected aim point.");
+    shotOwners.clear();
+
+    const auto& first = kCloneLoadouts[1];
+    const auto& second = kCloneLoadouts[2];
+    const auto unarmed = joaat("WEAPON_UNARMED");
+    expect(resolve_passenger_firearm(player, unarmed, first.fallbackWeaponHash, true, true) == first.fallbackWeaponHash,
+           "A seated unarmed reading falls back to the remembered gun.");
+    bestWeapon = second.fallbackWeaponHash;
+    expect(resolve_passenger_firearm(player, unarmed, first.fallbackWeaponHash, true, true) == bestWeapon,
+           "Best owned gun takes precedence over the remembered fallback.");
+    vehicleWeapon = first.fallbackWeaponHash;
+    expect(resolve_passenger_firearm(player, unarmed, second.fallbackWeaponHash, true, true) == vehicleWeapon &&
+           resolve_passenger_firearm(player, second.fallbackWeaponHash, 0, true, true) == second.fallbackWeaponHash,
+           "Current firearm, then vehicle firearm, take precedence.");
+    const auto stickyBomb = joaat("WEAPON_STICKYBOMB");
+    bestWeapon = vehicleWeapon = 51; // The mock weapon classified as a gun.
+    const auto throwableFallback = resolve_passenger_firearm(player, stickyBomb, 51, true, true, true);
+    PlayerShotOrigin origin{false, false};
+    std::uint64_t lastShot = 0;
+    fire_assisted_bullet(origin, player, throwableFallback, {8, 0, 0.5f}, lastShot, 1000, false, true, false);
+    expect(!seated_firearm_fallback(stickyBomb) && !throwableFallback && shotOwners.empty() && !lastShot,
+           "An explicitly equipped sticky bomb never selects a gun or dispatches a phantom shot.");
+    bestWeapon = vehicleWeapon = equipped = 0;
+
+    CloneSlot clone{};
+    clone.actor = {94, 0};
+    const auto grant = [&](std::uint32_t hash) {
+        set_clone_weapon(clone, hash, 1000, true, true, false, false, false, false, false, true, false, false);
+    };
+    grant(first.loadoutHash);
+    grant(second.loadoutHash);
+    expect(clone.arsenal.size() == 2 && equipped == second.fallbackWeaponHash,
+           "Granting B preserves A after the engine replaces the collection.");
+    cycle_clone_weapon(clone, true, false, true, true, false, false, true, false, 1100);
+    expect(activeMockCollection == first.loadoutHash && equipped == first.fallbackWeaponHash,
+           "Driving cycle wraps to A and reloads A's collection.");
+    cycle_clone_weapon(clone, true, false, true, true, false, false, true, false, 1200);
+    expect(activeMockCollection == second.loadoutHash && equipped == second.fallbackWeaponHash,
+           "Driving cycle reapplies B after A.");
+    grant(unarmed);
+    expect(equipped == unarmed && clone.arsenal.size() == 2, "Unarmed keeps the arsenal intact.");
+    equipped = activeMockCollection = 0;
+}
+
+void test_vehicle_ammo() {
+    const AmmoNatives natives{true, true, true, true, true};
+    CloneSlot driver{};
+    driver.actor = {94, 0};
+    const Ref vehicle{95, 0};
+    equipped = 51;
+    stock = 3;
+    triggerCalls = ammoWrites = reloadCalls = 0;
+    debitTrigger = true;
+    const auto fire = [&](std::uint64_t now) {
+        fire_clone_weapon(driver, 51, {8, 0, 0.5f}, now, false, true, true, false,
+                          true, false, natives, false, {}, vehicle);
+        observe_clone_shot(driver, natives, false, now + 1);
+    };
+    fire(1000);
+    fire(1300);
+    expect(read_ammo(driver.actor, 51).total == 1 && triggerCalls == 2 && shotOwners.size() == 2 && !ammoWrites,
+           "Two finite driver volleys spend two rounds through native trigger debits and the HUD stock reader.");
+    fire(1600);
+    fire(2000);
+    expect(reloadCalls == 1 && stock == 1 && triggerCalls == 2,
+           "Driver firing pauses at clip capacity and does not spend a round while reloading.");
+    fire(3400);
+    fire(3700);
+    expect(read_ammo(driver.actor, 51).total == 0 && triggerCalls == 3 && shotOwners.size() == 3,
+           "The last vehicle round fires exactly once and empty ammo blocks later requests.");
+    debitTrigger = false;
+    equipped = stock = 0;
+    shotOwners.clear();
+}
+
 void test_parked_car_locks() {
     expect(prefer_protagonist_vehicle(100.0f, std::nullopt) &&
            prefer_protagonist_vehicle(64.0f, 9.1f) &&
@@ -1083,10 +1370,10 @@ void test_parked_car_locks() {
 void test_main_menu_layout() {
     using namespace shvi::ui;
     using coop_menu::Operation;
-    const std::array<const char*, 15> labels{
+    const std::array<const char*, 16> labels{
         "P1", "P2", "P3", "P4", "Reunite team", "Dynamic camera", "Health Bars", "Ammo Display",
         "Phone (Dynamic Cam)", "Weapons & pickups", "Friendly Fire", "Infinite Ammo", "P2-P4 Revive",
-        "Appearance borrowing", "Testing"};
+        "Appearance borrowing", "Testing", "Menu shortcut"};
     for (int clones = 0; clones <= 3; ++clones) {
         coop_menu::View view{};
         view.hasClones = clones != 0;
@@ -1095,7 +1382,7 @@ void test_main_menu_layout() {
         coop_menu::Menu menu;
         menu.Update(view);
         menu.Handle(Action::Open);
-        const int total = clones ? 15 : 13;
+        const int total = clones ? 16 : 14;
         auto checkPosition = [&](int n) {
             const auto layout = menu.Layout();
             const auto count = std::to_string(n) + " / " + std::to_string(total);
@@ -1120,11 +1407,11 @@ void test_main_menu_layout() {
                 if (cmd.color != Color{255, 255, 255, 76}) continue;
                 const int group = segments / 2;
                 expect(group < 4 && cmd.w > 0 && std::abs(cmd.h - 0.0018f) < 0.000001f &&
-                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.444f / 15) + group * 0.018f)) < 0.00001f,
+                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.444f / 16) + group * 0.018f)) < 0.00001f,
                        "Split dividers must precede the correct rows.");
                 ++segments;
             }
-            expect(individual >= 9 && individual <= 11, "Only selection may hide individual dividers.");
+            expect(individual >= 10 && individual <= 12, "Only selection may hide individual dividers.");
             expect(captions == 4 && segments == 8 && footer, "Headings must fit inside the original list height.");
         };
         if (clones) {
@@ -1146,12 +1433,12 @@ void test_main_menu_layout() {
             if (!clones && (i == 4 || i == 5)) continue;
             checkPosition(++position);
             const auto command = menu.Handle(keys.Map(vk::Return));
-            if (i == 4 || i == 5 || i == 6 || i == 7 || i == 8 || i == 10 || i == 11 || i == 12) {
+            if (i == 4 || i == 5 || i == 6 || i == 7 || i == 8 || i == 10 || i == 11 || i == 12 || i == 15) {
                 const auto expected = i == 4 ? Operation::Reunite : i == 5 ? Operation::Camera :
                     i == 6 ? Operation::CycleHealthBars : i == 7 ? Operation::ToggleAmmoDisplay :
                     i == 8 ? Operation::CyclePhoneCamera : i == 10 ? Operation::ToggleFriendlyFire :
                     i == 11 ? Operation::ToggleInfiniteAmmo :
-                    Operation::ToggleCloneRevive;
+                    i == 12 ? Operation::ToggleCloneRevive : Operation::CycleMenuShortcut;
                 expect(command && command->operation == expected, "Root action must match the selected label.");
             } else {
                 expect(!command && menu.IsOnTestingPage() == (i == 14), "Only Testing enables live control.");
@@ -1828,6 +2115,27 @@ void test_exclusive_driver_guard() {
     expect(desired.size() == 1 && same(desired[0].vehicle, carA) && same(desired[0].driver, p2),
            "P1 seated as passenger must retain the departed driver's exclusive reservation.");
 
+    std::array<std::uint64_t, 4> savedOccupants{};
+    std::copy_n(occupants, savedOccupants.size(), savedOccupants.begin());
+    const auto savedUnavailableSeat = unavailableSeat;
+    const auto savedPassengerCount = passengers;
+    passengers = 2;
+    occupants[0] = 0;
+    occupants[1] = p1.lo;
+    occupants[2] = 0;
+    unavailableSeat = kDriverSeat;
+    expect(choose_vehicle_seat(carA, true, {}, p1, team, p2, 1000, false, guard.active_for(carA, p2)) == kDriverSeat,
+           "The exiting P2 can reboard the guarded, empty driver seat while P1 stays in front.");
+    expect(choose_vehicle_seat(carA, true, {carA, kDriverSeat}, p1, team, p2, 1000, false, true) == 1,
+           "The returning driver still respects P1's voluntary driver-seat reservation.");
+    occupants[0] = p1.lo;
+    occupants[1] = 0;
+    expect(choose_vehicle_seat(carA, true, {}, p1, team, p2, 1000, false, true) == kFrontPassengerSeat,
+           "When P1 drives, even the former exclusive driver reboards a passenger seat.");
+    std::copy(savedOccupants.begin(), savedOccupants.end(), occupants);
+    unavailableSeat = savedUnavailableSeat;
+    passengers = savedPassengerCount;
+
     // Unrelated vehicles without an active guard must remain untouched.
     desired.clear();
     retain_passenger_driver_guard(true, carB, Ref{}, p1, team, 1000, guard, desired);
@@ -1996,10 +2304,17 @@ void test_exclusive_driver_guard() {
                    "Testing lends the driver both sticks and restores the original mouse on return.");
         }
     }
+    expect(vehicle_camera_route(true, false, InputDevice::Pad1, true) == coop_input::Route::Legacy &&
+           vehicle_camera_route(true, false, InputDevice::Keyboard, true) == coop_input::Route::Legacy,
+           "An active phone chase view suppresses driver look injection into native controls.");
+    const auto cloneRoute = static_cast<coop_input::Route>(static_cast<unsigned>(coop_input::Route::Controller1) + 1u);
+    expect(vehicle_camera_route(true, true, InputDevice::Pad1) == coop_input::Route::Legacy &&
+           vehicle_camera_route(true, false, InputDevice::Pad1) == cloneRoute,
+           "Opening the weapon wheel restores P1 look and releasing it restores clone driver look.");
     expect(vehicle_camera_route(false, false, InputDevice::Pad1) == coop_input::Route::Legacy &&
            vehicle_camera_route(true, true, InputDevice::Pad1) == coop_input::Route::Legacy &&
            vehicle_camera_route(true, false, InputDevice::None) == coop_input::Route::Legacy,
-           "Native look when P1 is outside the vehicle, free-aiming, or no clone drives P1's vehicle.");
+           "Native look when P1 is outside the vehicle, using the wheel, or no clone drives P1's vehicle.");
     expect(vehicle_steer_bias(0.0f) == 0.0f && vehicle_steer_bias(0.02f) == 0.0f &&
            std::fabs(vehicle_steer_bias(0.15f)) > 0.04f &&
            std::fabs(vehicle_steer_bias(1.f, 0.f) - (-0.68f)) < 0.001f &&
@@ -2029,7 +2344,9 @@ void test_exclusive_driver_guard() {
         expect(!refresh_walk_task(walker, 0.0f, 1.5f, 1250) &&
                refresh_walk_task(walker, 0.0f, 1.5f, 1340) &&
                !refresh_walk_task(walker, 0.05f, 1.6f, 1100) &&
-               refresh_walk_task(walker, 0.30f, 1.5f, 1020),
+               !refresh_walk_task(walker, 0.16f, 1.5f, 1034) &&
+               refresh_walk_task(walker, 0.16f, 1.5f, 1035) &&
+               refresh_walk_task(walker, 0.23f, 1.5f, 1001),
                "Walk task refreshes responsively around obstacles and turns without spamming every frame.");
     }
 
@@ -2095,6 +2412,9 @@ int main(int argc, char** argv) {
     test_team_aim_pose();
     test_friendly_fire_menu();
     test_phone_camera();
+    test_controller_shortcuts();
+    test_vehicle_combat();
+    test_vehicle_ammo();
     test_health_bars();
     test_ammo();
     test_main_menu_layout();
@@ -2417,7 +2737,7 @@ int main(int argc, char** argv) {
     menuPads[0].Gamepad = menuPad;
     const bool menuConn[4]{true, false, false, false};
     const auto ev1 = poller.poll(menuPads, menuConn, joy, 1000);
-    expect(ev1.toggleMenu && ev1.up && ev1.back, "L3+R3 must toggle menu and D-pad/B must trigger edge events.");
+    expect(!ev1.toggleMenu && ev1.up && ev1.back, "The default ignores L3+R3 and retains D-pad/B edge events.");
     const auto ev2 = poller.poll(menuPads, menuConn, joy, 1050);
     expect(!ev2.toggleMenu && !ev2.up && !ev2.back, "Held menu buttons must not immediately repeat.");
     const auto ev3 = poller.poll(menuPads, menuConn, joy, 1350);
@@ -2426,7 +2746,7 @@ int main(int argc, char** argv) {
     poller.poll(menuPads, menuConn, joy, 1400);
     menuPads[0].Gamepad.wButtons = kXInputRightShoulder | kXInputDpadLeft;
     menuPads[0].Gamepad.sThumbLY = 30000;
-    const auto ev4 = poller.poll(menuPads, menuConn, joy, 1500, true);
+    const auto ev4 = poller.poll(menuPads, menuConn, joy, 1500, true, coop_shortcuts::Menu::RbLeft);
     expect(ev4.toggleMenu && !ev4.up, "RB+D-Pad Left must toggle menu and Left Stick must be ignored in Testing live control.");
     std::puts("All co-op regression checks passed.");
 }

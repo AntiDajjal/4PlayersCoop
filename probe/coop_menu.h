@@ -3,6 +3,7 @@
 #include <shvi/vi_ui.hpp>
 #include "coop_health.h"
 #include "coop_phone.h"
+#include "coop_shortcuts.h"
 
 #include <array>
 #include <cmath>
@@ -24,7 +25,7 @@ enum class Operation {
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
-    ToggleInfiniteAmmo, CyclePhoneCamera
+    ToggleInfiniteAmmo, CyclePhoneCamera, CycleMenuShortcut
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -85,6 +86,7 @@ struct View {
     bool hasClones = false;
     bool cameraAvailable = false;
     bool cameraSelected = false;
+    coop_shortcuts::Menu menuShortcut = coop_shortcuts::Menu::LbLeft;
     coop_phone::Mode phoneCameraMode = coop_phone::Mode::Overlay;
     bool borrowingEnabled = true;
     bool aimAvailable = false;
@@ -103,7 +105,7 @@ struct View {
         return protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
             clones == other.clones && hasClones == other.hasClones &&
             cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected &&
-            phoneCameraMode == other.phoneCameraMode &&
+            phoneCameraMode == other.phoneCameraMode && menuShortcut == other.menuShortcut &&
             borrowingEnabled == other.borrowingEnabled && aimAvailable == other.aimAvailable &&
             clonePickupsEnabled == other.clonePickupsEnabled &&
             sharePickupsEnabled == other.sharePickupsEnabled &&
@@ -252,7 +254,7 @@ public:
         if (view.cameraAvailable) {
             Button(root, "Dynamic camera", {Operation::Camera})
                 .Tag(view.cameraSelected ? "On" : "Off", view.cameraSelected ? kTagOn : kTagMuted)
-                .Hint("Enter or Ctrl+6 toggles the dynamic camera");
+                .Hint("F6 / Ctrl+6 or LB/L1 + R3 toggles the dynamic camera");
         } else {
             root.Section("Dynamic camera unavailable");
         }
@@ -334,6 +336,11 @@ public:
             testing.Section("Requires the co-op input host");
         }
 
+        const auto& shortcut = coop_shortcuts::preset(view.menuShortcut);
+        Button(root, "Menu shortcut", {Operation::CycleMenuShortcut})
+            .Tag(shortcut.label, kStatus)
+            .Hint(std::string("Cycle shortcut. Current: ") + shortcut.label + " | F8 always works.");
+
         menu_->RestorePath(path);
         menu_->SetOpen(open);
     }
@@ -375,7 +382,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
-        if (isRoot) { style.maxVisible = 15; style.itemHeight *= 12.f / 15.f; }
+        if (isRoot) { style.maxVisible = 16; style.itemHeight *= 12.f / 16.f; }
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -642,7 +649,7 @@ private:
             { "..........", ".###..###.", "##########", "##########", ".########.", "..######..", "...####...", "....##....", "..........", ".........." }, // Health Bars
             { "..#...#...", ".###.###..", ".###.###..", ".###.###..", ".###.###..", ".###.###..", ".###.###..", "..........", ".###.###..", ".........." }, // Ammo
         };
-        constexpr std::array iconForRow{0, 1, 1, 1, 2, 5, 8, 9, 3, 7, 9, 1, 4, 6};
+        constexpr std::array iconForRow{0, 1, 1, 1, 2, 5, 8, 9, 3, 7, 9, 1, 4, 6, 0};
         if (static_cast<std::size_t>(index) >= iconForRow.size()) return;
         constexpr float pixelY = 0.0022f;
         const float pixelX = pixelY / aspect;

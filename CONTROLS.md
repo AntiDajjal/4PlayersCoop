@@ -7,7 +7,7 @@ P1 is the native Story Mode protagonist. P2, P3 and P4 are co-op characters with
 ## Host & camera shortcuts (VODKA v0.7.3)
 
 - **F8**: open or close the 4PlayersCoop menu.
-- **F6** or **Ctrl+6**: toggle Dynamic Camera (enabled automatically when the first clone spawns).
+- **F6**, **Ctrl+6**, or **LB/L1 + R3** toggle Dynamic Camera. It starts automatically when the first clone spawns.
 - **Shift+F6**: toggle VODKA's cursor lock.
 - **F10**: open VODKA's in-game settings (graphics, controls, vehicle auto-centering).
 - **Pause (`Esc` / `P` / `Start` / `Options`)**: only **P1** (on P1's assigned device) and **Keyboard** (`Esc` or `P`, regardless of which player owns the keyboard) can pause the game. P2–P4 controllers cannot trigger pause.
@@ -17,11 +17,13 @@ P1 is the native Story Mode protagonist. P2, P3 and P4 are co-op characters with
 
 | Action | Keyboard | Xbox | PlayStation |
 | --- | --- | --- | --- |
-| Open or close | F8 | RB + D-pad Left or L3 + R3 | R1 + D-pad Left or L3 + R3 |
+| Open or close | F8 | LB + D-pad Left (default) | L1 + D-pad Left (default) |
 | Move up or down | Up / Down arrows | D-pad | D-pad |
 | Select or change a setting | Enter | A | Cross |
 | Back or close at root | Backspace | B | Circle |
 | Browse highlighted NPCs (Beta picker) | Left / Right arrows | D-pad Left / Right | D-pad Left / Right |
+
+**Menu shortcut** saves your selection in `coop.ini`. It offers LB/L1 + D-pad Left, RB/R1 + D-pad Left, LB/L1 + D-pad Down, RB/R1 + R3, L3 + R3, and Keyboard (F8). F8 works with every preset.
 
 Movement stays live while the Co-op menu is open. Use the arrow keys or D-pad for navigation and WASD or the left stick for movement. Close the menu to restore buttons shared with navigation. **Testing** can temporarily transfer P1's controls.
 
@@ -50,7 +52,7 @@ With the standard camera, P1 uses the game prompts and VODKA's `bindings.ini` la
 
 ## P1 Dynamic Camera Controls
 
-Toggle **Dynamic camera** in the menu or press **F6** / **Ctrl+6**. On foot, with a supported weapon, P1 gains co-op auto-aim. Movement stays on W A S D or the left stick. Binoculars and vehicle controls retain their native behavior.
+Toggle **Dynamic camera** in the menu or with **F6**, **Ctrl+6** or **LB/L1 + R3**. On foot, with a supported weapon, P1 gains co-op auto-aim. Movement stays on W A S D or the left stick.
 
 | Action | Keyboard and mouse | Xbox | PlayStation |
 | --- | --- | --- | --- |
@@ -91,7 +93,7 @@ Toggle **Dynamic camera** in the menu or press **F6** / **Ctrl+6**. On foot, wit
 
 Aim to acquire an eligible human target. The lock stays on that target while valid. With **Friendly Fire** enabled, teammates are eligible too. Animals are excluded from co-op auto-aim.
 
-Tap **Q** for the previous target or **E** for the next. Release the key before switching again. On a controller, flick the right stick left or right and return it to center between switches. **Only P1 with Dynamic Camera** uses the shoulder buttons to switch targets. For P2–P4, LB / L1 cycles weapons even while aiming.
+Tap **Q** for the previous target or **E** for the next. Release the key before switching again. On a controller, flick the right stick left or right and return it to center between switches. P1 uses the shoulder buttons to switch targets in Dynamic Camera on foot. As a passenger, use Q/E, the D-pad or a right-stick flick. For P2–P4, LB/L1 cycles weapons on foot and as a passenger.
 
 P2–P4 can switch on foot or as passengers with either camera. During a close attack, breaking free takes priority over switching with E. Release Ctrl before using keyboard aim or target switching.
 
@@ -105,7 +107,8 @@ P2–P4 can switch on foot or as passengers with either camera. During a close a
   - From the **front passenger seat**, if the driver seat is empty, press your accelerate control (`W` on keyboard without `Ctrl`, or `RT` / `R2` on gamepad without aiming) to move across to the wheel.
 - **Driver camera control**:
   - Whoever is driving the vehicle (P1, P2, P3 or P4) controls the vehicle camera (`Right Stick` / `R3` on controller, or `Mouse` / `C` on keyboard/mouse).
-  - If P1 is a passenger and holds aim (`LT`/`L2`/`RMB`) to shoot out the window, P1 temporarily regains aim camera control until releasing aim.
+  - When a teammate is driving, P1 can aim and fire from a passenger seat using co-op auto-aim. Use Q/E, the D-pad or a right-stick flick to switch targets. The driver keeps the camera.
+  - When P1 opens the phone in **2D Overlay**, the driver can orbit the shared-vehicle camera with the right stick. R3 looks behind.
 
 | P2–P4 driver action | Keyboard | Xbox | PlayStation |
 | --- | --- | --- | --- |
@@ -115,8 +118,13 @@ P2–P4 can switch on foot or as passengers with either camera. During a close a
 | Handbrake | Space | A or RB | Cross or R1 |
 | Strong acceleration on a straight | W with Left Shift | Press RT fully | Press R2 fully |
 | Move vehicle camera / look behind | Mouse / C | Right stick / R3 | Right stick / R3 |
+| Aim while driving | Hold right mouse button | Hold LB | Hold L1 |
+| Fire while driving | Left mouse button or G | LB + RB or B | L1 + R1 or Circle |
+| Cycle weapons while driving | Tab | X | Square |
 
-As a passenger, use your normal aim, fire, target switching and weapon cycling inputs. Drivers use the triggers for pedals.
+While the driver aims, use the right stick or D-pad to switch targets. A / Cross still applies the handbrake. P1 can use their own right stick or mouse while holding the weapon wheel open.
+
+As a passenger, use your normal aim, fire, target switching and weapon cycling inputs.
 
 ## Testing
 

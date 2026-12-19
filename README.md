@@ -63,7 +63,7 @@ Co-op runs in offline Story Mode. Everyone shares one view. Remote desktop tools
 1. Set up **VODKA v0.7.3** (portable ZIP or Windows installer) in its own folder. Open **VODKA Launcher** once, configure your game folder (`game_scarlett_master.exe`), install the recommended runtimes (`D3D12`, `DLSS`/`FSR`, etc.), confirm that Story Mode starts, and then **close both the game and VODKA Launcher**.
 2. Download `4PlayersCoop-v2.0.0-Windows-x64.zip` and the release's `SHA256SUMS.txt` from [GitHub Releases](https://github.com/vyksav/4PlayersCoop/releases). In PowerShell, run `Get-FileHash .\4PlayersCoop-v2.0.0-Windows-x64.zip -Algorithm SHA256` and compare the result with the ZIP's entry. Stop if they differ.
 3. Extract the **entire Windows ZIP** directly into your **VODKA v0.7.3** folder (beside `vodka.exe` and `vodka-launcher.exe`). You should see `Play-Coop.cmd`, `vodka-coop.exe`, `PROVENANCE.json`, `SHA256SUMS.txt`, `scripts/`, and `runtime/` beside `vodka.exe`. Keep the downloaded outer checksum file elsewhere.
-4. Make sure `vodka.exe` and `vodka-launcher.exe` are closed, then run **Play-Coop.cmd**. Once you can move in Story Mode, press **F8** (or **RB/R1 + D-pad Left** / **L3 + R3**) and select **P2 → Create P2**.
+4. Make sure `vodka.exe` and `vodka-launcher.exe` are closed, then run **Play-Coop.cmd**. Once you can move in Story Mode, press **F8** (or **LB/L1 + D-pad Left** by default) and select **P2 → Create P2**.
 
 `Play-Coop.cmd` reads your VODKA `launcher-config.json` automatically (portable folder first, then `%APPDATA%\app.skuza.vodka\launcher-config.json`) so your game path, saves, shader cache, resolution, DLSS/FSR/XeSS/Streamline/MFG settings, and bindings carry over automatically. It also verifies `vodka-coop.exe`, `runtime/shvi/shvi_core.dll`, and `runtime/shvi/plugins/story_probe.asi` against both `SHA256SUMS.txt` and `PROVENANCE.json` on every launch.
 
@@ -87,7 +87,7 @@ P1 controls the protagonist. Each friend controls a separate character (a **clon
 
 Open **F8 → P1 → Device** to choose your input. Create each teammate from their own page, then choose **Device** there. If a device is reserved, change its current owner's assignment first. **Reunite team** brings teammates back to P1.
 
-**Dynamic camera** starts with the first clone and restores the original view when the last one is removed. You can toggle it at any time in the menu or with **F6** / **Ctrl+6** (**Shift+F6** keeps VODKA's cursor lock shortcut). Under **Weapons & pickups**, choose individual or team pickups. Use a player's **Weapon** page for a specific loadout, **Story Characters** to swap between story models (Jason, Lucia, and unlocked story characters), or **Change appearance (NPC) [Beta]** to borrow a nearby or aimed NPC's appearance in-place.
+**Dynamic camera** starts with the first clone and restores the original view when the last one is removed. You can toggle it at any time in the menu or with **F6**, **Ctrl+6** or **LB/L1 + R3**. **Shift+F6** keeps VODKA's cursor lock shortcut. Under **Weapons & pickups**, choose individual or team pickups. Use a player's **Weapon** page for a specific loadout, **Story Characters** to swap between story models (Jason, Lucia, and unlocked story characters), or **Change appearance (NPC) [Beta]** to borrow a nearby or aimed NPC's appearance in-place.
 
 The menu saves these preferences to `runtime/shvi/coop.ini`. Close the game before editing by hand.
 
@@ -103,8 +103,8 @@ The menu saves these preferences to `runtime/shvi/coop.ini`. Close the game befo
 
 | Action | Keyboard and mouse | Xbox / PlayStation |
 | --- | --- | --- |
-| Toggle Co-op menu | F8 | RB / R1 + D-pad Left, or L3 + R3 |
-| Toggle Dynamic camera | F6 or Ctrl+6 | Via Co-op menu |
+| Toggle Co-op menu | F8 | LB / L1 + D-pad Left by default (configurable under **Menu shortcut**) |
+| Toggle Dynamic camera | F6 or Ctrl+6 | LB / L1 + R3 |
 | Toggle VODKA cursor lock / settings | Shift+F6 / F10 | — |
 | Pause game | Esc or P (always allowed) | Start / Options (**P1 only**) |
 | Select / back in menu | Enter / Backspace | A / B or Cross / Circle |

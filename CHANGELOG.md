@@ -2,6 +2,30 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.3-beta]
+
+> **Pre-release testing build:** Community preview toward `v2.1.0`. `v2.0.2` remains the stable `Latest` release while this build is validated.
+
+### Added
+
+- **Controller Dynamic Camera toggle (`LB/L1 + R3`)**: toggle Dynamic Camera directly from any controller without opening the Co-op Menu.
+- **Configurable Menu shortcut (`Menu shortcut` in F8 menu / `menu_shortcut` in `coop.ini`)**: six presets (`LB/L1 + D-pad Left` [new default, avoids GTA VI focus meter `L3+R3` and VISE's `RB/R1 + D-pad Left`], `RB/R1 + D-pad Left`, `LB/L1 + D-pad Down`, `RB/R1 + R3`, `L3 + R3`, and `Keyboard (F8)`).
+- **Driver drive-by shooting for P2–P4**: hold `LB/L1` (or `RMB` on keyboard) to aim with the auto-aim reticle, press `RB/R1` or `B/Circle` while aiming (or `LMB`/`G` on keyboard) to fire with real finite ammunition & reload tracking when Infinite Ammo is off, and press `X/Square` (`Tab` on keyboard) to cycle firearms.
+- **Persistent multi-weapon clone arsenal**: granting additional weapons/loadouts to P2–P4 from the menu now accumulates them instead of erasing the previous weapon.
+- **Assisted auto-aim for P1 passenger**: when a clone (P2–P4) drives a shared vehicle, P1 uses the same auto-aim + reticle system as P2–P4 (while keeping throwables like C4 native and preserving P1's weapon wheel when holding `LB/L1` or `Tab`), keeping camera control with the driver.
+- **Shared-vehicle driver rumble (`vodka-v0.7.3-coop.patch`)**: mirrors native vehicle vibration (`motor_targets`) to the clone driver's controller (XInput or PlayStation HID) while driving a shared vehicle with P1.
+
+### Fixed
+
+- **Re-boarding shared vehicle bug (`v2.0.2`)**: fixed P2–P4 getting placed in the back seat (or conflicting with `exclusiveDriver`) when exiting the driver seat with P1 as passenger and re-boarding the empty driver seat.
+- **Driver camera control when P1 opens the phone in a shared vehicle**: cuts native look routing so P2's right stick no longer moves P1's 3D phone, and adds right-stick/mouse orbit + Look Behind (`R3`) directly to the phone chase camera.
+- **Auto-aim accuracy on prone, crouching, and seated targets**: resolves real torso bones for all human NPCs (and head bone `SKEL_Head` for targets seated inside vehicles), excludes occupants of the shooter's own vehicle, and prioritizes nearby on-foot pedestrians over passing traffic.
+- **P2–P4 on-foot reversal responsiveness**: tightened walk-task refresh to `35 ms` with direct straight-walk heading on sharp reversals (`> 1.2 rad`).
+
+### Known limitations (beta)
+
+- While P1 sits as a passenger and a clone drives, GTA VI's native passenger camera may still zoom slightly at low speeds, and P1 does not play the lean-out arm animation while native drive-by controls are suppressed.
+
 ## [2.0.2]
 
 ### Added

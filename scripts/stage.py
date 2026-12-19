@@ -10,11 +10,11 @@ patches/vodka-v0.7.3-coop.patch patches/scripthook-vi-coop.patch patches/shvi-id
 patches/minhook-coop.patch
 probe/CMakeLists.txt probe/coop_camera_core.cmake probe/coop_camera_bridge.inl
 probe/coop_camera_view.h probe/coop_spawn_bridge.inl probe/coop_phone.h
-probe/coop_phone_bridge.inl probe/coop_menu.h probe/coop_health.h
+probe/coop_phone_bridge.inl probe/coop_shortcuts.h probe/coop_menu.h probe/coop_health.h
 probe/coop_input_bridge.cpp probe/coop_input_bridge.h probe/story_probe.cpp
 probe/build/bridge_regression.cpp probe/build/coop_regression.cpp""".split()
 
-REVIEWED_DEPS_FINGERPRINT = '5732a27c0b96af40d2dd84b7f387a60b5f44a8fa295cb936880d13038547f912'
+REVIEWED_DEPS_FINGERPRINT = '5761c411dde58512a1784ed39c0c8c85bac9a5c293d849b5b19f6103c5fa17a0'
 
 
 def digest(path):
@@ -38,7 +38,7 @@ def fingerprint(inputs):
     return sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def stage(root, cache, read):
+def stage(root, cache, read, host_build=None):
     for name in BUILD_FILES:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,7 +51,7 @@ def stage(root, cache, read):
     if REVIEWED_DEPS_FINGERPRINT == 'PENDING_AUDIT' or actual != REVIEWED_DEPS_FINGERPRINT:
         raise ValueError(f'Prepared tree differs from reviewed inventory (actual={actual})')
     (root / 'inputs.json').write_text(json.dumps(inputs, indent=2))
-    compile_all(root)
+    compile_all(root, host_build=host_build)
     if inventory(root) != inputs:
         raise ValueError('Source changed during compilation')
     return inputs, {name: digest(root / output) for name, output in OUTPUTS.items()}
