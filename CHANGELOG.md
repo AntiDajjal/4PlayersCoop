@@ -2,6 +2,16 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.4]
+
+Beta for VODKA v0.7.3. The stable release remains v2.0.2.
+
+### Fixed
+
+- P2–P4 retain camera control while driving, including when P1 carries a throwable. P1 can still aim from a passenger seat.
+- Releasing the accelerator keeps the car on course. Braking uses vehicle speed to avoid switching into reverse too early.
+- Reduced a recurring crash risk during co-op combat by avoiding repeated aim tasks on foot and in vehicles. Changing seats now discards pending aim cleanup from the previous seat.
+
 ## [2.0.3-beta]
 
 > **Pre-release testing build:** Community preview toward `v2.1.0`. `v2.0.2` remains the stable `Latest` release while this build is validated.

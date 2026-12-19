@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -317,6 +318,42 @@ struct PendingShot {
     bool hitBefore = false;
 };
 
+struct DriverSpeed {
+    float forward = 0.0f;
+    Vec3 position{};
+    std::uint64_t positionMs = 0;
+    std::uint64_t stillSinceMs = 0;
+
+    float sample(Vec3 nose, std::optional<Vec3> velocity, std::optional<Vec3> coords, std::uint64_t now);
+};
+
+struct AimWalkTask {
+    Ref actor{}, target{};
+    Vec3 goal{}, point{};
+    std::uint32_t weapon = 0;
+    std::uint64_t issuedAt = 0, retryAt = 0;
+    bool walking = false, instant = false;
+
+    void update(Ref ped, Vec3 origin, Vec3 aim, Vec3 move, Ref lock, std::uint32_t currentWeapon,
+                bool instantAim, std::uint64_t now, std::uint64_t walkRefreshMs);
+    bool forget(Ref ped);
+    void release(Ref ped, bool canClear);
+};
+
+struct PassengerAimTask {
+    Ref vehicle{}, target{};
+    int seat = -2;
+    Vec3 point{};
+    std::uint32_t weapon = 0;
+    std::uint64_t releaseAt = 0, nextUpdate = 0;
+    bool issued = false;
+
+    void update_seat(Ref car, int passengerSeat);
+    void update(Ref actor, Ref lock, Vec3 aim, std::uint32_t currentWeapon,
+                bool hasPedAim, bool hasCoordAim, std::uint64_t now);
+    void release(Ref actor, bool canClear, std::uint64_t now);
+};
+
 struct CloneSlot {
     Ref actor{};
     std::size_t slotId = 0;
@@ -331,6 +368,10 @@ struct CloneSlot {
     bool wasMoving = false;
     bool wasInVeh = false;
     bool wasAiming = false;
+    PassengerAimTask passengerAimTask{};
+    AimWalkTask footAimTask{};
+    bool meleeTaskIssued = false;
+    Ref driveTaskVehicle{};
     bool armed = false;
     float lastTaskHdgRad = -10.0f;
     float lastWalkPace = 0.0f;
@@ -338,9 +379,7 @@ struct CloneSlot {
     std::uint64_t stopDecelUntilMs = 0;
     int lastDriveAction = -1;
     float currentSteerBias = 0.0f;
-    float lastFwdSpeed = 0.0f;
-    Vec3 lastVehPos{};
-    std::uint64_t lastVehPosMs = 0;
+    DriverSpeed driveSpeed{};
     std::uint64_t deadSinceMs = 0;
     std::uint64_t nextReviveAttemptMs = 0;
     std::uint64_t reviveGraceUntilMs = 0;
@@ -374,12 +413,10 @@ struct CloneSlot {
     int reloadCapacity = 0;
     std::uint64_t reloadUntilMs = 0;
     std::uint64_t lastShotMs = 0;
-    std::uint64_t lastAimTaskMs = 0;
+    std::uint64_t lastMeleeTaskMs = 0, lastDriveWeaponAttemptMs = 0;
+    bool retriedAssignedSeat = false;
     bool aimStickHeld = false;
     std::uint64_t lastPickupCheckMs = 0;
-    Vec3 lastAimGo{};
-    Vec3 lastAimTarget{};
-    bool lastAimWalking = false;
     Ref lastAimLock{};
     Ref targetVeh{};
     int targetSeat = -2;
@@ -390,7 +427,10 @@ struct CloneSlot {
     Ref assignedVeh{};
     int assignedSeat = -2;
     std::uint64_t assignedVehUntilMs = 0;
+    std::uint64_t retryAssignedSeatAtMs = 0;
     bool prevPassengerAccel = false;
+    bool cancelledAllyJack = false;
+    bool clearedIdleAi = false;
     std::uint64_t shuffleUntilMs = 0;
 };
 
@@ -402,10 +442,7 @@ struct ProtagonistCombatState {
     Ref aimLock{};
     std::uint64_t lastShotMs = 0;
     bool aimStickHeld = false;
-    std::uint64_t lastAimTaskMs = 0;
-    Vec3 lastAimGo{};
-    Vec3 lastAimTarget{};
-    bool lastAimWalking = false;
+    AimWalkTask footAimTask{};
     bool wasAiming = false;
     bool passengerAim = false;
     std::uint32_t lastFirearm = 0;
@@ -762,6 +799,7 @@ bool build_cam_basis_3d(Vec3 camPos, Vec3 lookTarget, Vec3& outFwd, Vec3& outRig
 constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
 constexpr auto kPublishMovingCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA_MOVING");
 constexpr auto kGetEntityVelocity = shvi::sdk::EngineHash("GET_ENTITY_VELOCITY");
+constexpr auto kGetEntitySpeedVector = shvi::sdk::EngineHash("GET_ENTITY_SPEED_VECTOR");
 constexpr auto kPhoneState = shvi::sdk::EngineHash("VI_COOP_PHONE_STATE");
 constexpr auto kPhoneOverlayMode = shvi::sdk::EngineHash("VI_COOP_PHONE_OVERLAY_MODE");
 
@@ -2016,6 +2054,35 @@ coop_input::Route protagonist_route(InputDevice primary, bool soloAutomatic, boo
     return static_cast<Route>(static_cast<std::uint32_t>(Route::Controller1) + (slot - kControllerSlots.begin()));
 }
 
+float DriverSpeed::sample(Vec3 nose, std::optional<Vec3> velocity, std::optional<Vec3> coords,
+                          std::uint64_t now) {
+    if (velocity) forward = velocity->x * nose.x + velocity->y * nose.y + velocity->z * nose.z;
+    if (!coords) {
+        stillSinceMs = 0;
+        return forward;
+    }
+
+    const auto elapsed = now - positionMs;
+    if (!velocity && positionMs) {
+        if (elapsed < 20) return forward;
+        const Vec3 delta{coords->x - position.x, coords->y - position.y, coords->z - position.z};
+        if (delta.x == 0.0f && delta.y == 0.0f && delta.z == 0.0f) {
+            // The script can sample the same physics frame more than once.
+            // Require repeated stationary samples before allowing reverse at speed.
+            if (!stillSinceMs) stillSinceMs = now;
+            if (now - stillSinceMs < 120) return forward;
+            forward = 0.0f;
+        } else if (elapsed < 500) {
+            forward = (delta.x * nose.x + delta.y * nose.y + delta.z * nose.z) *
+                (1000.0f / static_cast<float>(elapsed));
+        }
+    }
+    stillSinceMs = 0;
+    position = *coords;
+    positionMs = now;
+    return forward;
+}
+
 float vehicle_steer_bias(float steer, float speedMps = 0.0f) {
     // SET_VEHICLE_STEER_BIAS writes radians directly to the vehicle steering component (0x74D5E091),
     // unlike internal AI helpers that multiply normalized [-1,1] by GetMaxSteerAngle() (~0.65-0.70 rad).
@@ -2029,7 +2096,15 @@ float vehicle_steer_bias(float steer, float speedMps = 0.0f) {
     return -std::copysign(kMaxSteerRad * curved * speedScale, steer);
 }
 
-float step_vehicle_steer(float currentBias, float targetBias, float dt) {
+bool driver_released_throttle(int previousAction, int action) {
+    return (previousAction == 34 && action == 9) ||
+           ((previousAction == 9 || previousAction == 34) && action == 0);
+}
+
+float step_vehicle_steer(float currentBias, float targetBias, float dt, bool releasedThrottle = false) {
+    // The steering native submits an absolute angle, so do not carry a
+    // residual steering command into a lower-throttle task with a centered stick.
+    if (releasedThrottle && targetBias == 0.0f) return 0.0f;
     const bool returning = std::fabs(targetBias) < std::fabs(currentBias) ||
                            (targetBias * currentBias < 0.0f);
     const float rate = returning ? 9.0f : 2.6f;
@@ -2402,7 +2477,7 @@ constexpr std::uint32_t kPassengerCombatControls[]{
     0xF84FA74Fu, 0x406ADFAEu, 0x07CE1E61u, // AIM, ACCURATE_AIM, ATTACK
     0xF8982F00u, 0x26A18F47u, 0xB3F388BCu, // INTERACT_LOCKON and variants
     0xD7CAFCEFu, 0xF4330038u, 0xEE2804D0u, 0x27AD4433u, // VEH_AIM/ATTACK, VEH_PASSENGER_AIM/ATTACK
-    0xB6F3E4FEu, 0x482560EEu, 0x5572F386u, 0x1D71D7AAu, // VEH_GUN_LR/UD, VEH_CAR_ATTACK, VEH_FLY_ATTACK
+    0x5572F386u, 0x1D71D7AAu, // VEH_CAR_ATTACK, VEH_FLY_ATTACK (leave VEH_GUN_LR/UD enabled for driver look)
     0x7ABC6A66u, 0xA5BDCD3Cu, 0x430593AAu, 0x6BE9C207u, 0x8A7B8833u, // SNIPER_ZOOM variants
 };
 constexpr std::uint32_t kOpenWeaponWheel = 0xAC4BD4F1u; // INPUT_OPEN_WHEEL_MENU
@@ -2674,6 +2749,82 @@ bool aim_task_moved(Vec3 point, Vec3 previous, bool teammate) {
     // Refresh a posture change without restarting the task for every walking bob.
     return (teammate && dz > 0.15f) ||
         std::fabs(point.x - previous.x) + std::fabs(point.y - previous.y) + dz > 1.0f;
+}
+
+bool AimWalkTask::forget(Ref ped) {
+    return same(std::exchange(actor, {}), ped) && valid(ped);
+}
+
+void AimWalkTask::release(Ref ped, bool canClear) {
+    if (forget(ped) && canClear) A::CLEAR_PED_TASKS(ped, false, false);
+}
+
+void AimWalkTask::update(Ref ped, Vec3 origin, Vec3 aim, Vec3 move, Ref lock, std::uint32_t currentWeapon,
+                         bool instantAim, std::uint64_t now, std::uint64_t walkRefreshMs) {
+    if (!finite(origin) || !finite(aim)) return;
+    if (valid(actor) && !same(actor, ped)) *this = {};
+    if (now < retryAt) return;
+
+    const float length = std::hypot(move.x, move.y);
+    const bool moving = length * length > 0.08f;
+    const Vec3 aimOffset{aim.x - origin.x, aim.y - origin.y, aim.z - origin.z};
+    const float aimLength = std::max(0.1f, std::hypot(aimOffset.x, aimOffset.y));
+    const Vec3 go = moving ? Vec3{origin.x + move.x / length * 3.0f, origin.y + move.y / length * 3.0f, origin.z}
+                           : Vec3{origin.x + aimOffset.x / aimLength * 20.0f, origin.y + aimOffset.y / aimLength * 20.0f, origin.z};
+    const Vec3 aimSample = valid(lock) || moving ? aim : aimOffset;
+    const bool goalMoved = moving && std::fabs(go.x - goal.x) + std::fabs(go.y - goal.y) > 1.0f;
+    if (valid(actor) && same(target, lock) && walking == moving && weapon == currentWeapon && instant == instantAim &&
+        !goalMoved && !aim_task_moved(aimSample, point, instantAim && valid(lock)) &&
+        (!moving || now - issuedAt < walkRefreshMs)) return;
+
+    // Aim, reticles and firing still use the current target each tick. Only the
+    // engine task is coalesced when input or a moving target changes every frame.
+    retryAt = now + 125;
+    A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(ped, go, aim, moving ? 1.0f : 0.0f, 0.5f, 0,
+                                            instantAim ? 1 : 0, 0, Ref{});
+    if (!dispatched()) return;
+    actor = ped;
+    target = lock;
+    goal = go;
+    point = aimSample;
+    walking = moving;
+    instant = instantAim;
+    weapon = currentWeapon;
+    issuedAt = now;
+}
+
+void PassengerAimTask::update_seat(Ref car, int passengerSeat) {
+    if (same(vehicle, car) && seat == passengerSeat) return;
+    *this = {};
+    vehicle = car;
+    seat = passengerSeat;
+}
+
+void PassengerAimTask::update(Ref actor, Ref lock, Vec3 aim, std::uint32_t currentWeapon,
+                              bool hasPedAim, bool hasCoordAim, std::uint64_t now) {
+    if (seat < 0 || !valid(vehicle) || !finite(aim)) return;
+    const Ref tracked = hasPedAim ? lock : Ref{};
+    if (!valid(tracked) && !hasCoordAim) return;
+    releaseAt = now + 160;
+    if (now < nextUpdate) return;
+    // The ped task tracks its target on its own. A coordinate task only needs
+    // replacing when its world-space point has actually moved.
+    if (issued && weapon == currentWeapon && same(target, tracked) &&
+        (valid(tracked) || dist_sq(aim, point) <= 4.0f)) return;
+    nextUpdate = now + 200;
+    if (valid(tracked)) A::TASK_VEHICLE_AIM_AT_PED(actor, tracked);
+    else A::TASK_VEHICLE_AIM_AT_COORD(actor, aim);
+    if (!dispatched()) return;
+    target = tracked;
+    point = aim;
+    weapon = currentWeapon;
+    issued = true;
+}
+
+void PassengerAimTask::release(Ref actor, bool canClear, std::uint64_t now) {
+    if (!issued || now < releaseAt) return;
+    issued = false;
+    if (canClear) A::CLEAR_PED_TASKS(actor, false, false);
 }
 
 struct PlayerShotOrigin {
@@ -3155,6 +3306,35 @@ void clear_clone_veh_target(CloneSlot& c) {
     c.targetVehUntilMs = 0;
 }
 
+bool seat_clone(CloneSlot& clone, Ref vehicle, int seat, std::uint64_t now) {
+    A::SET_PED_INTO_VEHICLE(clone.actor, vehicle, seat);
+    if (!dispatched()) return false;
+    clone.footAimTask.forget(clone.actor);
+    clone.meleeTaskIssued = false;
+    clone.passengerAimTask = {};
+    clone.assignedVeh = vehicle;
+    clone.assignedSeat = seat;
+    clone.assignedVehUntilMs = now + 1800;
+    clone.retryAssignedSeatAtMs = now + 200;
+    clone.retriedAssignedSeat = false;
+    return true;
+}
+
+bool assigned_seat_retry_due(const CloneSlot& clone, std::uint64_t now) {
+    return clone.usesNpcAppearance && !clone.retriedAssignedSeat && valid(clone.assignedVeh) &&
+        now >= clone.retryAssignedSeatAtMs && now < clone.assignedVehUntilMs && now >= clone.leavePendingUntilMs;
+}
+
+bool retry_assigned_seat(CloneSlot& clone, int seat) {
+    clone.retriedAssignedSeat = true;
+    A::SET_PED_INTO_VEHICLE(clone.actor, clone.assignedVeh, seat);
+    if (!dispatched()) return false;
+    clone.footAimTask.forget(clone.actor);
+    clone.meleeTaskIssued = false;
+    clone.assignedSeat = seat;
+    return true;
+}
+
 bool prefer_protagonist_vehicle(float playerDistanceSq, std::optional<float> otherDistanceSq) {
     return playerDistanceSq <= 10.0f * 10.0f &&
         (!otherDistanceSq || *otherDistanceSq > 3.0f * 3.0f);
@@ -3426,6 +3606,23 @@ bool seat_free(Ref vehicle, int seat, bool hasSeatFree) {
     return !seat_occupied(vehicle, seat) && (!hasSeatFree || A::IS_VEHICLE_SEAT_FREE(vehicle, seat));
 }
 
+std::optional<int> occupied_passenger_seat(Ref vehicle, Ref actor, bool hasMaxPass, int cached) {
+    if (cached >= 0) {
+        const Ref occupant = A::GET_PED_IN_VEHICLE_SEAT(vehicle, cached);
+        if (!dispatched()) return std::nullopt;
+        if (same(occupant, actor)) return cached;
+    }
+    const int count = hasMaxPass ? std::clamp(A::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle), 0, 16) : 1;
+    if (hasMaxPass && !dispatched()) return std::nullopt;
+    for (int seat = 0; seat < count; ++seat) {
+        if (seat == cached) continue;
+        const Ref occupant = A::GET_PED_IN_VEHICLE_SEAT(vehicle, seat);
+        if (!dispatched()) return std::nullopt;
+        if (same(occupant, actor)) return seat;
+    }
+    return -2;
+}
+
 struct VehicleApproach {
     Ref vehicle{};
     int seat = -2;
@@ -3495,8 +3692,11 @@ std::optional<int> choose_vehicle_seat(Ref vehicle, bool hasSeatFree,
 // jacking and seat changes can end it, never trigger another entry.
 constexpr std::uint64_t kPassengerFallbackDelayMs = 650;
 
-bool refresh_driver_idle(bool protectedDriver, int action, std::uint64_t last, std::uint64_t now) {
-    return protectedDriver && action == 0 && now - last >= 220;
+constexpr int kDriveTaskDurationMs = 1500;
+constexpr std::uint64_t kDriveTaskRefreshMs = 550;
+
+bool refresh_driver_task(int previousAction, int action, std::uint64_t last, std::uint64_t now) {
+    return action != previousAction || now - last >= kDriveTaskRefreshMs;
 }
 
 struct PassengerBoarding {
@@ -3781,7 +3981,7 @@ void restore_solo(Ref player, bool clearTasks, PlayerAimPose& pose, ProtagonistC
     passenger.nearest = {};
     passenger.checkAgainMs = 0;
     pose.update(false);
-    if (combat.wasAiming && clearTasks) A::CLEAR_PED_TASKS(player, false, false);
+    combat.footAimTask.release(player, clearTasks);
     combat = {};
     indicators = {};
     reticles.clear();
@@ -3912,6 +4112,7 @@ void run(void*) {
     const bool hasFrameTime     = has("GET_FRAME_TIME");
     const bool hasForward       = has("GET_ENTITY_FORWARD_VECTOR");
     const bool hasEntityVelocity = api->native_exists(kGetEntityVelocity);
+    const bool hasEntitySpeedVector = api->native_exists(kGetEntitySpeedVector);
     const bool hasMovingCamera = api->native_exists(kPublishMovingCoopView);
     const bool hasCamCoord      = has("GET_GAMEPLAY_CAM_COORD");
     const bool hasCamFov        = has("GET_GAMEPLAY_CAM_FOV");
@@ -3942,12 +4143,12 @@ void run(void*) {
     const bool hasLeaveVeh      = has("TASK_LEAVE_VEHICLE");
     const bool hasVehTempAction = has("TASK_VEHICLE_TEMP_ACTION");
     const bool hasSteerBias     = has("SET_VEHICLE_STEER_BIAS");
+    const bool hasVehicleControlFloat = has("_0x67ECBD982B3D09A5");
     const bool hasVehFwdSpeed   = has("SET_VEHICLE_FORWARD_SPEED");
     const bool hasGetSeat       = has("GET_PED_IN_VEHICLE_SEAT");
     const bool hasSeatFree      = has("IS_VEHICLE_SEAT_FREE");
     const bool hasMaxPass       = has("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS");
     const bool hasGettingIn = has("IS_PED_GETTING_INTO_A_VEHICLE");
-    const bool hasWarpInto = has("TASK_WARP_PED_INTO_VEHICLE");
     const bool hasEntering      = has("GET_VEHICLE_PED_IS_ENTERING") && has("GET_SEAT_PED_IS_TRYING_TO_ENTER");
     const bool hasIsJacking     = has("IS_PED_JACKING");
     const bool hasBeingJacked   = has("IS_PED_BEING_JACKED");
@@ -4295,6 +4496,12 @@ void run(void*) {
         if (dt < 0.004f) dt = 0.004f;
 
         player = A::PLAYER_PED_ID();
+        const auto player_foot_tasks_available = [&] {
+            return valid(player) && !boarding.pending() &&
+                (!hasInVeh || !A::IS_PED_IN_ANY_VEHICLE(player, false, false, true)) &&
+                (!hasGettingIn || !A::IS_PED_GETTING_INTO_A_VEHICLE(player)) &&
+                !valid(get_vehicle_approach(player, hasEntering).vehicle);
+        };
         const bool playing = valid(player) && A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX());
         auto step = RespawnRecovery::Step::Normal;
         if (!removals.empty() || !clones.empty() || !corpses.empty() || coopCam.selected) {
@@ -4401,7 +4608,8 @@ void run(void*) {
                 boarding = {};
                 exclusiveDriver.release_all();
                 pendingTeamWeaponSyncAtMs = 0;
-                restore_solo(player, hasClearTask, playerPose, protCombat, passengerEntry, coopCam, indicators, reticles);
+                restore_solo(player, hasClearTask && player_foot_tasks_available(), playerPose, protCombat,
+                             passengerEntry, coopCam, indicators, reticles);
             }
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
         }
@@ -4537,7 +4745,8 @@ void run(void*) {
                 pendingTeamWeaponSyncAtMs = 0;
                 boarding = {};
                 exclusiveDriver.release_all();
-                restore_solo(player, hasClearTask, playerPose, protCombat, passengerEntry, coopCam, indicators, reticles);
+                restore_solo(player, hasClearTask && player_foot_tasks_available(), playerPose, protCombat,
+                             passengerEntry, coopCam, indicators, reticles);
             }
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
             return next;
@@ -4623,6 +4832,9 @@ void run(void*) {
             c.wasMoving = false;
             c.wasInVeh = false;
             c.wasAiming = false;
+            c.footAimTask = {};
+            c.passengerAimTask = {};
+            c.meleeTaskIssued = false;
             c.underCloseAttack = false;
             c.lastAimLock = {};
             c.lastTaskHdgRad = -10.0f;
@@ -5762,6 +5974,9 @@ void run(void*) {
                         c.wasMoving = false;
                         c.wasInVeh = false;
                         c.wasAiming = false;
+                        c.footAimTask = {};
+                        c.passengerAimTask = {};
+                        c.meleeTaskIssued = false;
                         c.lastAimLock = {};
                         c.lastTaskHdgRad = -10.0f;
                         clear_clone_veh_target(c);
@@ -5788,9 +6003,8 @@ void run(void*) {
             inputBridge.SetPassengerCombat(false);
             if (!coopCam.selected) {
                 playerPose.update(false);
-                if (protCombat.wasAiming && hasClearTask && valid(player)) {
-                    A::CLEAR_PED_TASKS(player, false, false);
-                }
+                protCombat.footAimTask.release(player, hasClearTask && valid(protCombat.footAimTask.actor) &&
+                                                      player_foot_tasks_available());
                 protCombat = {};
                 continue;
             }
@@ -5810,6 +6024,7 @@ void run(void*) {
         const bool playerInVeh = hasInVeh && A::IS_PED_IN_ANY_VEHICLE(player, false, false, false);
         const Ref playerVehicle = playerInVeh && hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(player, false) : Ref{};
         auto playerApproach = get_vehicle_approach(player, hasEntering && !playerInVeh);
+        bool p1EntryChanged = false;
         const bool protectDriver = canBoardAsPassenger && hasGetVehUsing && finite(ppos);
         Ref nearbyCloneCar{};
         float closestCloneCar = kPassengerEntryRadius * kPassengerEntryRadius;
@@ -5848,6 +6063,7 @@ void run(void*) {
             const bool p1InFrontPassenger = same(A::GET_PED_IN_VEHICLE_SEAT(playerVehicle, kFrontPassengerSeat), player);
             if (tNow < p1ShuffleUntilMs && same(playerVehicle, p1ShuffleVeh) && !same(wheelOccupant, player)) {
                 playerApproach = {playerVehicle, kDriverSeat};
+                p1EntryChanged = true;
             }
             const bool driverSeatOpen = p1InFrontPassenger &&
                 seat_free(playerVehicle, kDriverSeat, hasSeatFree) &&
@@ -5860,18 +6076,21 @@ void run(void*) {
             if (should_shuffle_to_driver(p1InFrontPassenger, driverSeatOpen, p1AccelDown,
                                          prevProtPassengerAccel, tNow, p1ShuffleUntilMs)) {
                 if (exclusiveDriver.release_for_vehicle(playerVehicle)) {
-                    if (protCombat.wasAiming && hasClearTask) {
-                        A::CLEAR_PED_TASKS(player, false, false);
-                        protCombat.wasAiming = false;
-                    }
                     if (hasShuffleSeat) {
                         A::TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT(player, playerVehicle, kDriverSeat);
+                    } else {
+                        A::SET_PED_INTO_VEHICLE(player, playerVehicle, kDriverSeat);
                     }
-                    p1ShuffleVeh = playerVehicle;
-                    p1ShuffleUntilMs = tNow + 1400;
-                    playerApproach = {playerVehicle, kDriverSeat};
-                    passengerWatch = {};
-                    api->log("story_probe: P1 voluntary shuffle to driver seat");
+                    if (dispatched()) {
+                        p1EntryChanged = true;
+                        protCombat.footAimTask.forget(player);
+                        protCombat.wasAiming = false;
+                        p1ShuffleVeh = playerVehicle;
+                        p1ShuffleUntilMs = tNow + 1400;
+                        playerApproach = {playerVehicle, kDriverSeat};
+                        passengerWatch = {};
+                        api->log("story_probe: P1 voluntary shuffle to driver seat");
+                    }
                 }
             }
             retain_passenger_driver_guard(playerInVeh, playerVehicle, wheelOccupant, player,
@@ -5950,15 +6169,16 @@ void run(void*) {
                 const auto pos = A::GET_ENTITY_COORDS(car, true);
                 if (!dispatched() || !finite(ppos) || !finite(pos) || ally == clones.end() ||
                     dist_sq(pos, ppos) > kPassengerEntryRadius * kPassengerEntryRadius ||
-                    g_demoTarget || !hasWarpInto || !seat_free(car, seat, hasSeatFree) || !dispatched() ||
+                    g_demoTarget || !seat_free(car, seat, hasSeatFree) || !dispatched() ||
                     seat_reserved(car, seat, {}, clones, player, tNow)) {
                     api->log("story_probe: P1 passenger fallback skipped, no eligible seat or driver");
                     boarding = {};
                     break;
                 }
-                cancel_vehicle_entry(player);
-                A::TASK_WARP_PED_INTO_VEHICLE(player, car, seat);
+                A::SET_PED_INTO_VEHICLE(player, car, seat);
                 if (dispatched()) {
+                    p1EntryChanged = true;
+                    protCombat.footAimTask.forget(player);
                     playerApproach = boarding.reserved;
                     api->log("story_probe: P1 passenger fallback dispatched once");
                 } else {
@@ -5973,7 +6193,7 @@ void run(void*) {
             case PassengerBoarding::Result::Cancel:
                 if (!playerInVeh && (jacking || same(playerApproach.vehicle, car))) {
                     cancel_vehicle_entry(player);
-                    playerApproach = {};
+                    p1EntryChanged = true;
                 }
                 api->log("story_probe: P1 passenger task cancelled without retry");
                 break;
@@ -6003,14 +6223,11 @@ void run(void*) {
                 if (!seat) {
                     set_status("No free passenger seats");
                 } else if (boarding.begin(requested, nearest, *seat, wheel, tNow)) {
-                    // End a previous aim task before entry, never during it.
-                    if (protCombat.wasAiming) {
-                        A::CLEAR_PED_TASKS(player, false, false);
-                        protCombat.wasAiming = false;
-                    }
                     passengerWatch = {};
                     A::TASK_ENTER_VEHICLE(player, nearest, kVehicleEntryTimeoutMs, *seat, 2.0f, 1);
                     if (dispatched()) {
+                        protCombat.footAimTask.forget(player);
+                        protCombat.wasAiming = false;
                         playerApproach = boarding.reserved;
                         char line[96];
                         std::snprintf(line, sizeof(line), "story_probe: P1 passenger task requested seat=%d", *seat);
@@ -6077,7 +6294,7 @@ void run(void*) {
             hasPhoneTask && A::IS_PED_RUNNING_MOBILE_PHONE_TASK(player, true));
         const bool protDeadNow = valid(player) && ((hasIsDead && A::IS_ENTITY_DEAD(player)) ||
                                                    (hasPedDead && A::IS_PED_DEAD_OR_DYING(player, true)));
-        const bool playerAimReady = !boarding.pending() && !navigating && !g_demoTarget && !appearanceRequest &&
+        const bool playerAimReady = !p1EntryChanged && !boarding.pending() && !navigating && !g_demoTarget && !appearanceRequest &&
             !protDeadNow && finite(ppos);
         std::uint32_t equippedP1 = 0;
         const std::uint32_t protCurWpn = valid(player)
@@ -6125,7 +6342,9 @@ void run(void*) {
         }
         const bool sampleChase = screenFadedIn && !phoneOpen && gameplayView && !cinematicView && hasCamRot && hasCamFov;
         const bool useChase = cameraView == coop_phone::CameraView::VehicleChase && !phone.pause;
-        inputBridge.SetCameraRoute(vehicle_camera_route(playerInVeh, p1WeaponWheelOpen || (sharedPassenger && !assistPassengerAim),
+        const bool p1ThrowableAiming = sharedPassenger && !assistPassengerAim && hasFreeAimCheck &&
+            A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX());
+        inputBridge.SetCameraRoute(vehicle_camera_route(playerInVeh, p1WeaponWheelOpen || p1ThrowableAiming,
                                                         vehicleDriverDev, useChase));
         inputBridge.SetPassengerCombat(suppressPassengerCombat);
         if (suppressPassengerZoom && hasDisableControl) {
@@ -6314,15 +6533,17 @@ void run(void*) {
 
         // Native camera keeps its own aim and movement. Only route an explicit clone target
         // through the assisted shot when Friendly Fire is enabled.
-        const bool protOnFoot = valid(player) && (!hasInVeh || !A::IS_PED_IN_ANY_VEHICLE(player, false, false, true));
+        const bool protOnFoot = valid(player) && !playerInVeh && !valid(playerApproach.vehicle) &&
+            (!hasInVeh || !A::IS_PED_IN_ANY_VEHICLE(player, false, false, true)) &&
+            (!hasGettingIn || !A::IS_PED_GETTING_INTO_A_VEHICLE(player));
         PedAimFrame aimFrame{hasBoneIndex && hasBonePos, hasHumanPed, hasInVeh};
         const auto target_aim_point = [&](Ref target) { return aimFrame.resolve(target); };
         if (playerHasFirearm) protCombat.lastFirearm = protCurWpn;
         const bool canAim = playerAimReady && protOnFoot && playerHasFirearm;
         const auto clear_player_aim_task = [&] {
-            if (!protCombat.wasAiming) return;
             protCombat.wasAiming = false;
-            if (hasClearTask && valid(player)) A::CLEAR_PED_TASKS(player, false, false);
+            protCombat.footAimTask.release(player, hasClearTask && protOnFoot &&
+                                          !boarding.pending() && !p1EntryChanged && !protDeadNow);
         };
         if (protCombat.passengerAim != assistPassengerAim) {
             clear_player_aim_task();
@@ -6397,10 +6618,9 @@ void run(void*) {
             protCombat.prevSwitchRight = switchRightDown;
 
             if (assistPassengerAim) {
-                // The seated aim task drives the animation while the clone owns camera input.
+                // Keep P1's assisted shots independent of the clone's vehicle camera.
                 protCombat.freeAimUntil = 0;
                 if (!p1WeaponWheelOpen && (pAimInput || pFireInput)) {
-                    const Ref previousTarget = protCombat.aimLock;
                     float aimDx = camFx, aimDy = camFy;
                     const Ref target = update_aim_lock(protCombat.aimLock, protCombat.aimStickHeld, player, ppos,
                         pStickR, pStickU, camFx, camFy, camRx, camRy, 45.0f, player, clones,
@@ -6412,16 +6632,6 @@ void run(void*) {
                         aimPos = target_aim_point(target);
                         aimPointReady = finite(aimPos);
                     }
-                    if (!protCombat.wasAiming || !same(target, previousTarget) || tNow - protCombat.lastAimTaskMs >= 1200) {
-                        if (valid(target) && hasVehAimPed) {
-                            A::TASK_VEHICLE_AIM_AT_PED(player, target);
-                            protCombat.wasAiming = true;
-                        } else if (hasVehAimCoord && aimPointReady) {
-                            A::TASK_VEHICLE_AIM_AT_COORD(player, aimPos);
-                            protCombat.wasAiming = true;
-                        }
-                        protCombat.lastAimTaskMs = tNow;
-                    }
                     if (pFireInput && aimPointReady) {
                         const auto weapon = resolve_passenger_firearm(
                             player, protCurWpn, protCombat.lastFirearm, hasVehicleWeapon, hasBestWpn, hasGunCheck);
@@ -6430,13 +6640,11 @@ void run(void*) {
                                              team_aim(target, player, clones, friendlyFireEnabled), playerVehicle);
                     }
                 } else {
-                    clear_player_aim_task();
                     protCombat.aimLock = {};
                     protCombat.aimStickHeld = false;
                 }
             } else if (!coopCam.active) {
-                if (protCombat.wasAiming && hasClearTask) A::CLEAR_PED_TASKS(player, false, false);
-                protCombat.wasAiming = false;
+                clear_player_aim_task();
                 protCombat.aimLock = {};
                 if (pAimInput && gameplayView && coop_input::GameHasFocus()) {
                     const auto index = A::GET_PLAYER_INDEX();
@@ -6464,7 +6672,6 @@ void run(void*) {
                     }
                 }
             } else if (pAimInput || pFireInput) {
-                const bool freshAim = !protCombat.wasAiming || (hasSimulatedAim && playerPose.weapon != protCurWpn);
                 playerPose.update(hasSimulatedAim, protCurWpn, tNow, hasFreeAimCheck);
                 protCombat.wasAiming = true;
                 float pAimDx = camFx, pAimDy = camFy;
@@ -6488,31 +6695,8 @@ void run(void*) {
                 if (hasHeading) A::SET_ENTITY_HEADING(player, aimHdg);
 
                 if (hasAimWalkTask) {
-                    const bool walking = (pMoveFwd * pMoveFwd + pMoveRight * pMoveRight) > 0.08f;
-                    Vec3 go = ppos;
-                    float aimSpeed = 0.0f;
-                    if (walking) {
-                        float mdx = camFx * pMoveFwd + camRx * pMoveRight;
-                        float mdy = camFy * pMoveFwd + camRy * pMoveRight;
-                        float mlen = std::hypot(mdx, mdy);
-                        if (mlen > 0.001f) { mdx /= mlen; mdy /= mlen; }
-                        go = Vec3{ppos.x + mdx * 3.0f, ppos.y + mdy * 3.0f, ppos.z};
-                        aimSpeed = 1.0f;
-                    } else {
-                        float adx = aimPos.x - ppos.x, ady = aimPos.y - ppos.y;
-                        float an = std::max(0.1f, std::hypot(adx, ady));
-                        go = Vec3{ppos.x + (adx / an) * 20.0f, ppos.y + (ady / an) * 20.0f, ppos.z};
-                        aimSpeed = 0.0f;
-                    }
-                    const bool goMoved = (std::fabs(go.x - protCombat.lastAimGo.x) + std::fabs(go.y - protCombat.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = aim_task_moved(aimPos, protCombat.lastAimTarget, instantAim && valid(target));
-                    if (freshAim || walking != protCombat.lastAimWalking || goMoved || aimMoved || (tNow - protCombat.lastAimTaskMs >= 2500)) {
-                        A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(player, go, aimPos, aimSpeed, 0.5f, 0, instantAim ? 1 : 0, 0, Ref{});
-                        protCombat.lastAimTaskMs = tNow;
-                        protCombat.lastAimGo = go;
-                        protCombat.lastAimTarget = aimPos;
-                        protCombat.lastAimWalking = walking;
-                    }
+                    const Vec3 move{camFx * pMoveFwd + camRx * pMoveRight, camFy * pMoveFwd + camRy * pMoveRight, 0.0f};
+                    protCombat.footAimTask.update(player, ppos, aimPos, move, target, protCurWpn, instantAim, tNow, 2500);
                 }
                 if (pFireInput) {
                     fire_assisted_bullet(playerOrigin, player, protCurWpn, aimPos, protCombat.lastShotMs, tNow,
@@ -6520,17 +6704,11 @@ void run(void*) {
                                          team_aim(target, player, clones, friendlyFireEnabled));
                 }
             } else if (!protCombat.holdFreeAim(tNow)) {
-                if (protCombat.wasAiming) {
-                    protCombat.wasAiming = false;
-                    if (hasClearTask) A::CLEAR_PED_TASKS(player, false, false);
-                }
+                clear_player_aim_task();
                 protCombat.aimLock = {};
             }
         } else {
-            if (protCombat.wasAiming && valid(player)) {
-                protCombat.wasAiming = false;
-                if (hasClearTask) A::CLEAR_PED_TASKS(player, false, false);
-            }
+            clear_player_aim_task();
             protCombat.aimLock = {};
             protCombat.targetingModeSet = false;
         }
@@ -6581,8 +6759,14 @@ void run(void*) {
                 c.wasInVeh = inVeh;
                 c.leavePendingUntilMs = 0;
                 c.lastDriveAction = -1;
-                c.lastVehPosMs = 0;
-                c.lastFwdSpeed = 0.0f;
+                c.driveTaskVehicle = {};
+                c.passengerAimTask = {};
+                c.footAimTask = {};
+                c.meleeTaskIssued = false;
+                c.wasAiming = false;
+                c.lastAimLock = {};
+                c.aimStickHeld = false;
+                c.driveSpeed = {};
                 if (inVeh) {
                     c.enteredVehAtMs = tNow;
                     c.wasMoving = false;
@@ -6615,23 +6799,23 @@ void run(void*) {
                         api->log(settleLog);
                     }
                 } else if (finite(cpos) && dist_sq(cpos, c.settlePos) > 0.25f) {
-                    lock_clone_ai(c.actor, player, c.usesNpcAppearance);
-                    clear_npc_behavior(c.actor);
                     teleport_ped_safe_exact(c.actor, c.settlePos, hasCoordsNoOff);
                     if (c.settleHasHeading && hasHeading) A::SET_ENTITY_HEADING(c.actor, c.settleHeading);
-                    if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                     cpos = A::GET_ENTITY_COORDS(c.actor, true);
                 }
             }
             // Never let native AI start autonomous combat or fleeing on a clone when its player isn't aiming/firing
-            if (!inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
+            const bool idleAi = !inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
                 ((hasInCombat && A::IS_PED_IN_COMBAT(c.actor, Ref{})) ||
-                 (c.usesNpcAppearance && hasFleeing && A::IS_PED_FLEEING(c.actor)))) {
+                 (c.usesNpcAppearance && hasFleeing && A::IS_PED_FLEEING(c.actor)));
+            if (idleAi && !c.clearedIdleAi) {
                 clear_npc_behavior(c.actor);
-                if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
+                c.footAimTask.forget(c.actor);
+                c.meleeTaskIssued = false;
                 c.wasMoving = false;
                 c.wasAiming = false;
             }
+            c.clearedIdleAi = idleAi;
 
             // Detect close-range animal / melee attack or ragdoll so the clone can break free with Square/X/B/E
             c.underCloseAttack = false;
@@ -6667,6 +6851,8 @@ void run(void*) {
                     }
                     c.wasMoving = false;
                     c.wasAiming = false;
+                    c.footAimTask.forget(c.actor);
+                    c.meleeTaskIssued = false;
                     char msg[96];
                     std::snprintf(msg, sizeof(msg), "%s broke free!", coop_menu::slot_tag(c.slotId));
                     set_status(msg);
@@ -6698,21 +6884,24 @@ void run(void*) {
                 const bool cancel = in.vehTogglePressed || in.jumpPressed || in.aim;
                 if (exists && !conflict && !cancel && tNow < c.targetVehUntilMs) continue;
 
-                cancel_vehicle_entry(c.actor);
+                const bool entering = valid(get_vehicle_approach(c.actor, hasEntering).vehicle) ||
+                    (hasGettingIn && A::IS_PED_GETTING_INTO_A_VEHICLE(c.actor));
+                if (jackingAlly || entering || (exists && tNow < c.targetVehUntilMs && !hasEntering && !hasGettingIn)) {
+                    cancel_vehicle_entry(c.actor);
+                    c.cancelledAllyJack = jackingAlly;
+                }
                 clear_clone_veh_target(c);
                 if (conflict && !cancel) {
                     const auto seat = free_passenger_seat(vehicle, hasSeatFree, playerApproach, clones, c.actor, tNow);
                     if (seat && finite(cpos) &&
                         dist_sq(cpos, A::GET_ENTITY_COORDS(vehicle, true)) <= kPassengerEntryRadius * kPassengerEntryRadius) {
-                        A::SET_PED_INTO_VEHICLE(c.actor, vehicle, *seat);
-                        c.assignedVeh = vehicle;
-                        c.assignedSeat = *seat;
-                        c.assignedVehUntilMs = tNow + 1800;
-                        api->log("story_probe: redirected contested boarding to passenger seat");
+                        if (seat_clone(c, vehicle, *seat, tNow)) {
+                            api->log("story_probe: redirected contested boarding to passenger seat");
+                        }
                     }
                     continue;
                 }
-                if (in.vehTogglePressed) continue;
+                continue;
             }
 
             // Anti-jacking symmetry: if this clone is ever trying to jack the protagonist or another clone,
@@ -6721,37 +6910,34 @@ void run(void*) {
                 const Ref victim = hasGetJackTarget ? A::GET_JACK_TARGET(c.actor) : Ref{};
                 const bool victimIsAlly = valid(victim) && (same(victim, player) || is_already_tracked(victim));
                 if (victimIsAlly) {
+                    if (c.cancelledAllyJack) continue;
+                    c.cancelledAllyJack = true;
                     const Ref victimCar = hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(victim, false) : Ref{};
                     cancel_vehicle_entry(c.actor);
                     clear_clone_veh_target(c);
                     if (valid(victimCar) && A::DOES_ENTITY_EXIST(victimCar)) {
                         const auto seat = free_passenger_seat(victimCar, hasSeatFree, playerApproach, clones, c.actor, tNow);
-                        if (seat) {
-                            A::SET_PED_INTO_VEHICLE(c.actor, victimCar, *seat);
-                            c.assignedVeh = victimCar;
-                            c.assignedSeat = *seat;
-                            c.assignedVehUntilMs = tNow + 1800;
+                        if (seat && seat_clone(c, victimCar, *seat, tNow)) {
                             lock_clone_ai(c.actor, player, c.usesNpcAppearance);
                         }
                     }
                     continue;
                 }
             }
+            c.cancelledAllyJack = false;
 
             // Retain disguised NPC clones if ambient AI tries to eject them right after boarding an ally vehicle
-            if (!inVeh && c.usesNpcAppearance && valid(c.assignedVeh) &&
-                tNow < c.assignedVehUntilMs && tNow >= c.leavePendingUntilMs && !in.vehTogglePressed) {
+            if (!inVeh && !in.vehTogglePressed && assigned_seat_retry_due(c, tNow)) {
                 if (A::DOES_ENTITY_EXIST(c.assignedVeh) && finite(cpos) &&
                     dist_sq(cpos, A::GET_ENTITY_COORDS(c.assignedVeh, true)) <= kPassengerEntryRadius * kPassengerEntryRadius) {
                     int targetSeat = c.assignedSeat;
-                    if (targetSeat < kDriverSeat || seat_occupied(c.assignedVeh, targetSeat, c.actor)) {
+                    if (targetSeat < kDriverSeat || seat_occupied(c.assignedVeh, targetSeat, c.actor) ||
+                        seat_reserved(c.assignedVeh, targetSeat, playerApproach, clones, c.actor, tNow)) {
                         const auto fallback = free_passenger_seat(c.assignedVeh, hasSeatFree, playerApproach, clones, c.actor, tNow);
                         targetSeat = fallback ? *fallback : -2;
                     }
                     if (targetSeat >= kDriverSeat) {
-                        cancel_vehicle_entry(c.actor);
-                        A::SET_PED_INTO_VEHICLE(c.actor, c.assignedVeh, targetSeat);
-                        lock_clone_ai(c.actor, player, true);
+                        if (retry_assigned_seat(c, targetSeat)) lock_clone_ai(c.actor, player, true);
                         continue;
                     }
                 }
@@ -6765,16 +6951,15 @@ void run(void*) {
                         if (canBoardAsPassenger && unseated_rider(vehicle, c.actor, player, clones)) {
                             const auto seat = free_passenger_seat(vehicle, hasSeatFree, playerApproach, clones, c.actor, tNow);
                             if (seat) {
-                                cancel_vehicle_entry(c.actor);
-                                A::SET_PED_INTO_VEHICLE(c.actor, vehicle, *seat);
-                                c.assignedVeh = vehicle;
-                                c.assignedSeat = *seat;
-                                c.assignedVehUntilMs = tNow + 1800;
-                                api->log("story_probe: moved unseated rider to free passenger seat");
+                                if (seat_clone(c, vehicle, *seat, tNow)) {
+                                    api->log("story_probe: moved unseated rider to free passenger seat");
+                                }
                                 continue;
                             }
                         }
                         A::TASK_LEAVE_VEHICLE(c.actor, vehicle, 0, Ref{}, 0, 0);
+                        if (!dispatched()) continue;
+                        c.passengerAimTask = {};
                         const bool keepForPassenger = playerInVeh && same(playerVehicle, vehicle) &&
                             !same(A::GET_PED_IN_VEHICLE_SEAT(vehicle, kDriverSeat), player);
                         if (keepForPassenger) {
@@ -6834,7 +7019,6 @@ void run(void*) {
                             !same(A::GET_PED_IN_VEHICLE_SEAT(vehicle, kDriverSeat), c.actor)) {
                             exclusiveDriver.release_for_vehicle(vehicle);
                         }
-                        cancel_vehicle_entry(c.actor);
                         c.leavePendingUntilMs = 0;
                         c.wasMoving = false;
                         c.wasAiming = false;
@@ -6852,17 +7036,17 @@ void run(void*) {
                         // cannot yank an ally or loop entering/exiting. When an NPC occupies the driver seat,
                         // use TASK_ENTER_VEHICLE with ECF_JACK_ANYONE (9) so P2-P4 carjack just like P1.
                         if (*seat != kDriverSeat || returningToGuardedWheel || (!npcDriverInSeat && c.usesNpcAppearance) || !hasEnterVeh) {
-                            A::SET_PED_INTO_VEHICLE(c.actor, vehicle, *seat);
-                            c.assignedVeh = vehicle;
-                            c.assignedSeat = *seat;
-                            c.assignedVehUntilMs = tNow + 1800;
-                            lock_clone_ai(c.actor, player, c.usesNpcAppearance);
+                            if (seat_clone(c, vehicle, *seat, tNow)) lock_clone_ai(c.actor, player, c.usesNpcAppearance);
                         } else {
-                            c.targetVeh = vehicle;
-                            c.targetSeat = kDriverSeat;
-                            c.targetVehUntilMs = tNow + kVehicleEntryTimeoutMs;
                             const int enterFlags = npcDriverInSeat ? 9 : 1;
                             A::TASK_ENTER_VEHICLE(c.actor, vehicle, kVehicleEntryTimeoutMs, kDriverSeat, 2.0f, enterFlags);
+                            if (dispatched()) {
+                                c.footAimTask.forget(c.actor);
+                                c.meleeTaskIssued = false;
+                                c.targetVeh = vehicle;
+                                c.targetSeat = kDriverSeat;
+                                c.targetVehUntilMs = tNow + kVehicleEntryTimeoutMs;
+                            }
                         }
                         continue;
                     }
@@ -6874,9 +7058,13 @@ void run(void*) {
                 if (tNow < c.leavePendingUntilMs) continue;
                 if (tNow - c.enteredVehAtMs >= 600) {
                     const Ref veh = hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(c.actor, false) : Ref{};
-                    const bool cloneIsDriver = valid(veh) && hasGetSeat &&
-                        same(A::GET_PED_IN_VEHICLE_SEAT(veh, kDriverSeat), c.actor);
-                    const auto vehicle_combat = [&](bool aim, bool fire, bool cycleWeapon, bool driving, int switchDir) {
+                    if (hasGetVehUsing && !dispatched()) continue;
+                    const bool canReadSeat = valid(veh) && hasGetSeat;
+                    const Ref driver = canReadSeat ? A::GET_PED_IN_VEHICLE_SEAT(veh, kDriverSeat) : Ref{};
+                    if (canReadSeat && !dispatched()) continue;
+                    const bool cloneIsDriver = same(driver, c.actor);
+                    const auto vehicle_combat = [&](bool aim, bool fire, bool cycleWeapon, bool driving, int switchDir,
+                                                    bool canUsePassengerTask) {
                         if (cycleWeapon) {
                             cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                                hasBestWpn, hasHeldWpn, driving, hasWpnGroup, tNow);
@@ -6886,15 +7074,14 @@ void run(void*) {
                             c.wasAiming = true;
                             std::uint32_t w = clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn);
                             if (!supports_player_aim(w, hasGunCheck, hasBinocularCheck) &&
-                                (freshAim || (driving && tNow - c.lastAimTaskMs >= 350))) {
-                                if (driving) c.lastAimTaskMs = tNow;
+                                (freshAim || (driving && tNow - c.lastDriveWeaponAttemptMs >= 350))) {
+                                if (driving) c.lastDriveWeaponAttemptMs = tNow;
                                 cycle_clone_weapon(c, hasGiveWpnCol, hasHasWeapon, hasSetWeapon, hasGetCurWpn,
                                                    hasBestWpn, hasHeldWpn, driving, hasWpnGroup, tNow);
                                 w = clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn);
                             }
                             if (supports_player_aim(w, hasGunCheck, hasBinocularCheck)) {
                                 float aimDx = camFx, aimDy = camFy;
-                                const Ref prevLock = c.lastAimLock;
                                 const Ref target = update_aim_lock(
                                     c.lastAimLock, c.aimStickHeld, c.actor, cpos,
                                     in.aimRight, in.aimUp, camFx, camFy, camRx, camRy,
@@ -6903,17 +7090,17 @@ void run(void*) {
                                 Vec3 aimPos{cpos.x + aimDx * 25.0f, cpos.y + aimDy * 25.0f, cpos.z + 0.4f};
                                 if (valid(target)) {
                                     Vec3 tp = target_aim_point(target);
-                                    if (!finite(tp)) return;
+                                    if (!finite(tp)) {
+                                        if (canUsePassengerTask) c.passengerAimTask.release(c.actor, hasClearTask, tNow);
+                                        return;
+                                    }
                                     aimPos = tp;
                                 } else if (driving && fire && hasForward && valid(veh)) {
                                     const auto forward = horizontal_vehicle_forward(A::GET_ENTITY_FORWARD_VECTOR(veh));
                                     if (forward) aimPos = {cpos.x + forward->x * 25.0f, cpos.y + forward->y * 25.0f, cpos.z + 0.4f};
                                 }
-                                const bool lockChanged = !same(target, prevLock);
-                                if (!driving && (freshAim || lockChanged || tNow - c.lastAimTaskMs >= 1200)) {
-                                    if (valid(target) && hasVehAimPed) A::TASK_VEHICLE_AIM_AT_PED(c.actor, target);
-                                    else if (hasVehAimCoord) A::TASK_VEHICLE_AIM_AT_COORD(c.actor, aimPos);
-                                    c.lastAimTaskMs = tNow;
+                                if (canUsePassengerTask) {
+                                    c.passengerAimTask.update(c.actor, target, aimPos, w, hasVehAimPed, hasVehAimCoord, tNow);
                                 }
                                 if (fire) {
                                     fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt,
@@ -6924,34 +7111,43 @@ void run(void*) {
                         } else if (c.wasAiming) {
                             c.wasAiming = false;
                             c.lastAimLock = {};
-                            if (!driving && hasClearTask) A::CLEAR_PED_TASKS(c.actor, false, false);
                         }
+                        if (canUsePassengerTask) c.passengerAimTask.release(c.actor, hasClearTask, tNow);
                     };
                     if (cloneIsDriver) {
+                        c.passengerAimTask = {};
+                        if (!same(c.driveTaskVehicle, veh)) {
+                            c.driveTaskVehicle = veh;
+                            c.lastDriveAction = -1;
+                            c.driveSpeed = {};
+                            c.currentSteerBias = 0.0f;
+                        }
                         c.prevPassengerAccel = false;
                         c.shuffleUntilMs = 0;
                         if (same(c.targetVeh, veh) && c.targetSeat == kDriverSeat) {
                             clear_clone_veh_target(c);
                         }
-                        // Measure forward speed along vehicle nose without 0ms-tick glitches
-                        float fwdSpeed = c.lastFwdSpeed;
-                        Vec3 vp = A::GET_ENTITY_COORDS(veh, true);
-                        if (finite(vp)) {
-                            if (c.lastVehPosMs == 0 || (tNow - c.lastVehPosMs) >= 500) {
-                                c.lastVehPos = vp;
-                                c.lastVehPosMs = tNow;
-                                c.lastFwdSpeed = 0.0f;
-                                fwdSpeed = 0.0f;
-                            } else if (hasForward && (tNow - c.lastVehPosMs) >= 20) {
-                                Vec3 fw = A::GET_ENTITY_FORWARD_VECTOR(veh);
-                                if (finite(fw)) {
-                                    float dtVeh = static_cast<float>(tNow - c.lastVehPosMs) / 1000.0f;
-                                    fwdSpeed = ((vp.x - c.lastVehPos.x) * fw.x + (vp.y - c.lastVehPos.y) * fw.y) / dtVeh;
-                                    c.lastFwdSpeed = fwdSpeed;
-                                }
-                                c.lastVehPos = vp;
-                                c.lastVehPosMs = tNow;
+                        Vec3 fw{};
+                        bool haveForward = false;
+                        if (hasForward) {
+                            fw = A::GET_ENTITY_FORWARD_VECTOR(veh);
+                            haveForward = dispatched() && finite(fw) && (fw.x != 0.0f || fw.y != 0.0f || fw.z != 0.0f);
+                        }
+                        float fwdSpeed = c.driveSpeed.forward;
+                        if (haveForward) {
+                            std::optional<Vec3> velocity;
+                            if (hasEntityVelocity) {
+                                const auto v = shvi::invoke<Vec3>(kGetEntityVelocity, veh.lo, veh.hi);
+                                if (dispatched() && finite(v)) velocity = v;
                             }
+                            if (!velocity && hasEntitySpeedVector) {
+                                // The build's SDK metadata labels the two entity cells as a vector.
+                                const auto v = shvi::invoke<Vec3>(kGetEntitySpeedVector, veh.lo, veh.hi, false);
+                                if (dispatched() && finite(v)) velocity = v;
+                            }
+                            const auto vp = A::GET_ENTITY_COORDS(veh, true);
+                            const auto position = dispatched() && finite(vp) ? std::optional{vp} : std::nullopt;
+                            fwdSpeed = c.driveSpeed.sample(fw, velocity, position, tNow);
                         }
 
                         const bool keyboard = device == InputDevice::Keyboard;
@@ -6963,14 +7159,13 @@ void run(void*) {
                         if (combat.handbrake) {
                             action = 6; // handbrake (sets 0x281E61A5 = 1.0f)
                         } else if (in.throttle > 0.15f) {
-                            // In GTA VI build 1794606036, vtable 0x1466C39C0 drives straight without
-                            // touching steering component 0x74D5E091: action 9 = 0.5f throttle (cruise),
-                            // action 34 = 1.0f full throttle (matches P1 top speed).
+                            // Build 1794606036: actions 9 and 34 use the same centered steering
+                            // helper with 0.5 and 1.0 throttle, respectively.
                             if (!hasSteerBias && in.steerLeft) action = 7;
                             else if (!hasSteerBias && in.steerRight) action = 8;
                             else action = (in.boost || in.throttle > 0.65f) ? 34 : 9;
                         } else if (in.brake > 0.15f && fwdSpeed > 1.5f) {
-                            action = 24; // foot brake without handbrake so high-speed braking does not spin out
+                            action = 24; // foot brake with a centered steering request
                         } else if (in.brake > 0.15f) {
                             // When SET_VEHICLE_STEER_BIAS is available, use straight reverse (28)
                             // so steering is not doubled by actions 13/14.
@@ -6981,31 +7176,44 @@ void run(void*) {
                             action = 5;
                         }
 
-                        // Always keep a temp action alive (never let it expire while rolling or parked),
-                        // otherwise ambient driver AI wakes up and yanks the car hard right toward the curb.
-                        // Build 1794606036: action 1's update at RVA 0xACB0B0 writes light brake
-                        // (0.2) and only runs its steering helper if the constructor flag is set.
-                        // The TASK_VEHICLE_TEMP_ACTION native leaves that flag clear.
-                        const bool holdIdle = c.usesNpcAppearance || same(playerVehicle, veh) ||
-                            (boarding.pending() && same(boarding.driver, c.actor) && same(boarding.reserved.vehicle, veh));
-                        const bool keepDriverIdle = refresh_driver_idle(holdIdle, action, c.lastVehActionMs, tNow);
+                        // Keep a temp action alive to retain driver control while rolling or parked.
+                        // Action 40 runs the centered steering helper without writing pedal values.
+                        // Clear the pedals explicitly while coasting. Action 24 applies the foot brake.
+                        constexpr int kCenteredSteeringAction = 40;
+                        const bool coastWithCenteredSteering = hasVehicleControlFloat && action == 0;
+                        const bool releasedThrottle = !keyboard && hasVehTempAction &&
+                            driver_released_throttle(c.lastDriveAction, action);
                         if (hasVehTempAction) {
-                            if (action != 0) {
-                                if (action != c.lastDriveAction || (tNow - c.lastVehActionMs >= 180)) {
-                                    A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, action, 600);
+                            // Reissuing the native replaces the engine's script-task record.
+                            // Renew before the timeout and apply input changes immediately.
+                            if (refresh_driver_task(c.lastDriveAction, action, c.lastVehActionMs, tNow)) {
+                                const int tempAction = action != 0 ? action :
+                                    (coastWithCenteredSteering ? kCenteredSteeringAction : 1);
+                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, tempAction, kDriveTaskDurationMs);
+                                if (dispatched()) {
                                     c.lastDriveAction = action;
                                     c.lastVehActionMs = tNow;
                                 }
-                            } else if (c.lastDriveAction != 0 || keepDriverIdle || (tNow - c.lastVehActionMs >= 220)) {
-                                A::TASK_VEHICLE_TEMP_ACTION(c.actor, veh, 1, 500);
-                                c.lastDriveAction = 0;
-                                c.lastVehActionMs = tNow;
+                            }
+                            if (coastWithCenteredSteering) {
+                                // The native rotates the 64-bit selector by 32 bits and adds flag
+                                // 0x1000. Mode 2 gives the same flags as SET_VEHICLE_STEER_BIAS.
+                                constexpr std::uint64_t kThrottleChannel = 0xEA0151DC00000000ull;
+                                constexpr std::uint64_t kBrakeChannel = 0x0E83633C00000000ull;
+                                constexpr std::uint64_t kHandbrakeChannel = 0x281E61A500000000ull;
+                                constexpr int kScriptInputMode = 2;
+                                using shvi::nativedb::_UNNAMED::_0x67ECBD982B3D09A5;
+                                _0x67ECBD982B3D09A5(veh, kThrottleChannel, 0.0f, kScriptInputMode);
+                                _0x67ECBD982B3D09A5(veh, kBrakeChannel, 0.0f, kScriptInputMode);
+                                _0x67ECBD982B3D09A5(veh, kHandbrakeChannel, 0.0f, kScriptInputMode);
                             }
                         }
                         // Apply speed-sensitive, rate-limited steering after each task refresh.
                         const float targetBias = vehicle_steer_bias(in.steer, fwdSpeed);
-                        c.currentSteerBias = step_vehicle_steer(c.currentSteerBias, targetBias, dt);
-                        if (hasSteerBias) A::SET_VEHICLE_STEER_BIAS(veh, c.currentSteerBias);
+                        c.currentSteerBias = step_vehicle_steer(c.currentSteerBias, targetBias, dt, releasedThrottle);
+                        if (hasSteerBias) {
+                            A::SET_VEHICLE_STEER_BIAS(veh, c.currentSteerBias);
+                        }
 
                         const bool cycle = combatEnabled && (keyboard ? in.weaponCyclePressed :
                             (in.jumpPressed && !buttons.camera() && !buttons.menu(menuShortcut)));
@@ -7014,9 +7222,12 @@ void run(void*) {
                              buttons.left && !c.prevDriverDpadLeft ? -1 : 0);
                         c.prevDriverDpadLeft = buttons.left;
                         c.prevDriverDpadRight = buttons.right;
-                        vehicle_combat(combat.aim, combat.fire, cycle, true, switchDir);
+                        vehicle_combat(combat.aim, combat.fire, cycle, true, switchDir, false);
                     } else {
                         c.currentSteerBias = 0.0f;
+                        c.driveSpeed = {};
+                        c.lastDriveAction = -1;
+                        c.driveTaskVehicle = {};
                         const bool inFrontPassenger = valid(veh) && hasGetSeat &&
                             same(A::GET_PED_IN_VEHICLE_SEAT(veh, kFrontPassengerSeat), c.actor);
                         const bool driverSeatOpen = inFrontPassenger &&
@@ -7028,17 +7239,19 @@ void run(void*) {
                             if ((playerInVeh && same(playerVehicle, veh)) || valid(exclusiveDriver.driver_for(veh))) {
                                 exclusiveDriver.claim_driver(veh, c.actor);
                             }
-                            c.wasAiming = false;
-                            c.lastAimLock = {};
-                            c.targetVeh = veh;
-                            c.targetSeat = kDriverSeat;
-                            c.targetVehUntilMs = tNow + 2200;
-                            c.shuffleUntilMs = tNow + 1400;
                             if (hasShuffleSeat) {
                                 A::TASK_SHUFFLE_TO_NEXT_VEHICLE_SEAT(c.actor, veh, kDriverSeat);
                             } else {
                                 A::SET_PED_INTO_VEHICLE(c.actor, veh, kDriverSeat);
                             }
+                            if (!dispatched()) continue;
+                            c.passengerAimTask = {};
+                            c.wasAiming = false;
+                            c.lastAimLock = {};
+                            c.targetVeh = veh;
+                            c.targetSeat = kDriverSeat;
+                            c.targetVehUntilMs = tNow + 2200;
+                            c.shuffleUntilMs = c.targetVehUntilMs;
                             char shuffleLog[96];
                             std::snprintf(shuffleLog, sizeof(shuffleLog),
                                           "story_probe: %s voluntary shuffle to driver seat",
@@ -7049,7 +7262,18 @@ void run(void*) {
                         if (tNow < c.shuffleUntilMs) {
                             continue;
                         }
-                        vehicle_combat(in.aim, in.fire, in.weaponCyclePressed, false, in.manualSwitchDir);
+                        if (same(c.targetVeh, veh) && c.targetSeat == kDriverSeat) clear_clone_veh_target(c);
+                        bool canUsePassengerTask = false;
+                        if (canReadSeat && (in.aim || in.fire || c.passengerAimTask.issued)) {
+                            const int cached = same(c.passengerAimTask.vehicle, veh) ? c.passengerAimTask.seat : -2;
+                            const auto seat = inFrontPassenger ? std::optional{kFrontPassengerSeat} :
+                                occupied_passenger_seat(veh, c.actor, hasMaxPass, cached);
+                            if (seat) {
+                                c.passengerAimTask.update_seat(veh, *seat);
+                                canUsePassengerTask = *seat >= 0;
+                            }
+                        }
+                        vehicle_combat(in.aim, in.fire, in.weaponCyclePressed, false, in.manualSwitchDir, canUsePassengerTask);
                     }
                 }
                 continue;
@@ -7065,13 +7289,13 @@ void run(void*) {
 
             // --- Aiming, strafing and firing on foot (always-on clone auto-aim) ---
             if ((in.aim || in.fire) && finite(cpos)) {
-                clear_clone_veh_target(c);
-                const bool freshAim = !c.wasAiming;
                 c.wasAiming = true;
-                c.wasMoving = false;
-                c.smoothedPace = 0.0f;
-                c.stopDecelUntilMs = 0;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
+                const auto aim_replaced_walk = [&] {
+                    c.wasMoving = false;
+                    c.smoothedPace = 0.0f;
+                    c.stopDecelUntilMs = 0;
+                };
 
                 float aimDx = camFx, aimDy = camFy;
                 const Ref target = update_aim_lock(
@@ -7090,9 +7314,15 @@ void run(void*) {
 
                 if (!armedNow) {
                     // Unarmed melee attack against closest foe in front
-                    if (in.fire && valid(target) && hasCombatPed && (freshAim || (tNow - c.lastAimTaskMs >= 2000))) {
+                    if (in.fire && valid(target) && hasCombatPed &&
+                        (!c.meleeTaskIssued || tNow - c.lastMeleeTaskMs >= 2000)) {
                         A::TASK_COMBAT_PED(c.actor, target, 0, 0, 0, 0);
-                        c.lastAimTaskMs = tNow;
+                        if (dispatched()) {
+                            c.footAimTask.forget(c.actor);
+                            c.meleeTaskIssued = true;
+                            c.lastMeleeTaskMs = tNow;
+                            aim_replaced_walk();
+                        }
                     }
                     continue;
                 }
@@ -7105,30 +7335,12 @@ void run(void*) {
                 const bool instantAim = !valid(target) || team_aim(target, player, clones, friendlyFireEnabled);
                 // Strafe while aiming, or hold aim stance with arms up when standing still
                 if (hasAimWalkTask) {
-                    const bool walking = (in.moveFwd * in.moveFwd + in.moveRight * in.moveRight) > 0.08f;
-                    Vec3 go = cpos;
-                    float aimSpeed = 0.0f;
-                    if (walking) {
-                        float mdx = camFx * in.moveFwd + camRx * in.moveRight;
-                        float mdy = camFy * in.moveFwd + camRy * in.moveRight;
-                        float mlen = std::hypot(mdx, mdy);
-                        if (mlen > 0.001f) { mdx /= mlen; mdy /= mlen; }
-                        go = Vec3{cpos.x + mdx * 3.0f, cpos.y + mdy * 3.0f, cpos.z};
-                        aimSpeed = 1.0f;
-                    } else {
-                        float adx = aimPos.x - cpos.x, ady = aimPos.y - cpos.y;
-                        float an = std::max(0.1f, std::hypot(adx, ady));
-                        go = Vec3{cpos.x + (adx / an) * 20.0f, cpos.y + (ady / an) * 20.0f, cpos.z};
-                        aimSpeed = 0.0f;
-                    }
-                    const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = aim_task_moved(aimPos, c.lastAimTarget, instantAim && valid(target));
-                    if (freshAim || walking != c.lastAimWalking || goMoved || aimMoved || (tNow - c.lastAimTaskMs >= 3500)) {
-                        A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, instantAim ? 1 : 0, 0, Ref{});
-                        c.lastAimTaskMs = tNow;
-                        c.lastAimGo = go;
-                        c.lastAimTarget = aimPos;
-                        c.lastAimWalking = walking;
+                    const Vec3 move{camFx * in.moveFwd + camRx * in.moveRight,
+                                    camFy * in.moveFwd + camRy * in.moveRight, 0.0f};
+                    c.footAimTask.update(c.actor, cpos, aimPos, move, target, w, instantAim, tNow, 3500);
+                    if (valid(c.footAimTask.actor)) {
+                        c.meleeTaskIssued = false;
+                        aim_replaced_walk();
                     }
                 }
 
@@ -7137,12 +7349,12 @@ void run(void*) {
                                       hasShootIgnore, hasShootBullet, ammoNatives, infiniteAmmo, target);
                 }
                 continue;
-            } else if (c.wasAiming) {
-                c.wasAiming = false;
-                c.lastAimLock = {};
-                if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
             }
 
+            c.wasAiming = false;
+            c.lastAimLock = {};
+            const bool hadAimTask = c.footAimTask.forget(c.actor);
+            const bool hadMeleeTask = std::exchange(c.meleeTaskIssued, false);
             if (in.jumpPressed && hasJump && (tNow - c.lastJumpMs > 700)) {
                 c.lastJumpMs = tNow;
                 if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
@@ -7155,6 +7367,8 @@ void run(void*) {
             if (c.lastJumpMs && tNow - c.lastJumpMs < 350) continue;
 
             const float inputMag = std::min(1.0f, std::hypot(in.moveFwd, in.moveRight));
+            const bool walkReplacesAim = mode == MoveMode::Anim && hasWalkTask && inputMag > 0.08f && finite(cpos);
+            if ((hadAimTask || hadMeleeTask) && !walkReplacesAim && hasStand) A::TASK_STAND_STILL(c.actor, -1);
             if (inputMag > 0.08f && finite(cpos)) {
                 c.stopDecelUntilMs = 0;
                 float dx = camFx * in.moveFwd + camRx * in.moveRight;

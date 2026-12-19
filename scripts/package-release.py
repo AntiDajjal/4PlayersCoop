@@ -24,7 +24,7 @@ def main():
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--cache', type=Path, help='Offline directory with pinned upstream ZIPs')
     parser.add_argument('--final-commit', help='Full SHA of the clean documentation-integrated HEAD')
-    parser.add_argument('--label', default='v2.0.3-beta', help='Release version label (e.g. v2.0.3-beta or v2.1.0)')
+    parser.add_argument('--label', default='v2.0.4', help='Release version label (e.g. v2.0.4 or v2.1.0)')
     args = parser.parse_args()
     head = git('rev-parse', 'HEAD').decode().strip()
     git('merge-base', '--is-ancestor', BASE, head)

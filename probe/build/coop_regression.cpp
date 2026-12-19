@@ -33,6 +33,13 @@ std::uint32_t equipped = 0, vehicleWeapon = 0, bestWeapon = 0, activeMockCollect
 std::vector<std::pair<Ref, Ref>> pedVehicles;
 Ref ammoOwner{};
 int healthReads = 0, maxReads = 0;
+struct TaskCall {
+    std::uint64_t native;
+    Ref actor;
+};
+std::vector<TaskCall> taskCalls;
+bool captureTasks = false;
+std::uint64_t rejectedTask = 0;
 
 struct DamageCall {
     Ref actor;
@@ -93,6 +100,12 @@ void native_push(std::uint64_t argument) {
 }
 std::uint64_t* native_call() {
     result[0] = result[1] = 0;
+    if (captureTasks && (hash == shvi_engine_hash("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD") ||
+        hash == shvi_engine_hash("TASK_VEHICLE_AIM_AT_PED") || hash == shvi_engine_hash("TASK_VEHICLE_AIM_AT_COORD") ||
+        hash == shvi_engine_hash("CLEAR_PED_TASKS") || hash == shvi_engine_hash("SET_PED_INTO_VEHICLE"))) {
+        taskCalls.push_back({hash, {args.at(0), args.at(1)}});
+        return result;
+    }
     if (hash == shvi_engine_hash("GET_CURRENT_PED_WEAPON")) {
         *reinterpret_cast<std::uint32_t*>(args.at(2)) = equipped;
         result[0] = equipped != 0;
@@ -1217,6 +1230,12 @@ void test_controller_shortcuts() {
 }
 
 void test_vehicle_combat() {
+    const auto is_suppressed = [](std::uint32_t control) {
+        return std::find(std::begin(kPassengerCombatControls), std::end(kPassengerCombatControls), control) !=
+            std::end(kPassengerCombatControls);
+    };
+    expect(!is_suppressed(0xB6F3E4FEu) && !is_suppressed(0x482560EEu),
+           "Passenger combat leaves VEH_GUN_LR and VEH_GUN_UD available for driver look.");
     using coop_shortcuts::driver_combat;
     using coop_shortcuts::Menu;
     const auto input = [](std::uint16_t keys) {
@@ -2315,6 +2334,23 @@ void test_exclusive_driver_guard() {
            vehicle_camera_route(true, true, InputDevice::Pad1) == coop_input::Route::Legacy &&
            vehicle_camera_route(true, false, InputDevice::None) == coop_input::Route::Legacy,
            "Native look when P1 is outside the vehicle, using the wheel, or no clone drives P1's vehicle.");
+    {
+        DriverSpeed speed;
+        const Vec3 nose{0.0f, 1.0f, 0.0f};
+        const Vec3 first{0.0f, 0.0f, 0.0f};
+        const Vec3 next{0.0f, 3.1f, 0.0f};
+        expect(speed.sample(nose, Vec3{4.0f, 31.0f, 2.0f}, first, 1000) == 31.0f &&
+               speed.sample(nose, std::nullopt, first, 1081) == 31.0f &&
+               std::fabs(speed.sample(nose, std::nullopt, next, 1100) - 31.0f) < 0.001f,
+               "A repeated physics position preserves forward speed until the next movement sample.");
+        expect(speed.sample(nose, std::nullopt, next, 1620) > 1.5f &&
+               speed.sample(nose, std::nullopt, next, 1739) > 1.5f &&
+               speed.sample(nose, std::nullopt, next, 1740) == 0.0f,
+               "Position fallback permits reverse only after stationary samples span the grace period.");
+        expect(speed.sample(nose, Vec3{4.0f, -2.0f, 1.0f}, next, 1760) == -2.0f &&
+               speed.sample(nose, Vec3{}, next, 1780) == 0.0f,
+               "Native velocity reports signed forward motion and an immediate real standstill.");
+    }
     expect(vehicle_steer_bias(0.0f) == 0.0f && vehicle_steer_bias(0.02f) == 0.0f &&
            std::fabs(vehicle_steer_bias(0.15f)) > 0.04f &&
            std::fabs(vehicle_steer_bias(1.f, 0.f) - (-0.68f)) < 0.001f &&
@@ -2329,6 +2365,17 @@ void test_exclusive_driver_guard() {
         expect(firstStep < 0.0f && firstStep > -0.10f &&
                std::fabs(returnStep - (-0.4f)) > std::fabs(firstStep),
                "Steering rate-limits sudden key/stick inputs and returns to center faster than it turns in.");
+        for (const auto& [previous, next] : {std::pair{34, 9}, std::pair{9, 0}, std::pair{34, 0}}) {
+            const bool released = driver_released_throttle(previous, next);
+            expect(released && step_vehicle_steer(-0.4f, 0.0f, 0.016f, released) == 0.0f &&
+                   step_vehicle_steer(0.4f, 0.0f, 0.016f, released) == 0.0f,
+                   "Partial and complete throttle release discard stale steering on either side when the stick is centered.");
+            expect(step_vehicle_steer(0.0f, -0.68f, 0.016f, released) == firstStep,
+                   "Steering input keeps its existing smoothing through a throttle release.");
+        }
+        expect(!driver_released_throttle(34, 34) && !driver_released_throttle(9, 34) &&
+               !driver_released_throttle(34, 24),
+               "Task refresh, acceleration and braking do not trigger the neutral steering reset.");
     }
     expect(desired_walk_pace(0.10f, false, false) < 0.50f &&
            desired_walk_pace(1.0f, false, false) == 2.0f &&
@@ -2354,6 +2401,125 @@ void test_exclusive_driver_guard() {
 }
 }
 
+void test_task_registry_pressure() {
+    const Ref p1{91, 1}, p2{91, 2}, p3{91, 3}, p4{91, 4};
+    const Ref car{92, 1}, nextCar{92, 2}, target{93, 1}, nextTarget{93, 2};
+    const auto footNative = shvi_engine_hash("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD");
+    const auto pedNative = shvi_engine_hash("TASK_VEHICLE_AIM_AT_PED");
+    const auto coordNative = shvi_engine_hash("TASK_VEHICLE_AIM_AT_COORD");
+    const auto clearNative = shvi_engine_hash("CLEAR_PED_TASKS");
+    const auto seatNative = shvi_engine_hash("SET_PED_INTO_VEHICLE");
+    const auto calls = [&](std::uint64_t native, Ref actor) {
+        return std::count_if(taskCalls.begin(), taskCalls.end(), [&](const TaskCall& call) {
+            return call.native == native && same(call.actor, actor);
+        });
+    };
+    captureTasks = true;
+    AimWalkTask p1Aim{}, p4Aim{};
+    PassengerAimTask p2Aim{}, p3Aim{};
+    p2Aim.update_seat(car, 0);
+    p3Aim.update_seat(car, 1);
+    // 80 simulated seconds at 125 Hz. The old foot path rewrote every frame
+    // for these aim deltas; both old passenger paths rewrote every 1200 ms.
+    for (int frame = 0; frame < 10000; ++frame) {
+        const auto now = 1000 + static_cast<std::uint64_t>(frame) * 8;
+        const Vec3 aim{10.0f + static_cast<float>(frame % 2) * 4.0f, 20, 0.5f};
+        // A steadily advancing target stresses both walking goal and aim point.
+        const Vec3 advancing{static_cast<float>(frame) * 2.0f, 20, 0.5f};
+        p1Aim.update(p1, {}, advancing, {1, 0, 0}, target, 51, false, now, 2500);
+        p4Aim.update(p4, {}, advancing, {}, target, 51, false, now, 3500);
+        p2Aim.update(p2, target, aim, 51, true, true, now);
+        p3Aim.update(p3, {}, {10, 20, 0.5f}, 51, true, true, now);
+        p2Aim.release(p2, true, now);
+        p3Aim.release(p3, true, now);
+    }
+    expect(calls(footNative, p1) == 625 && calls(footNative, p4) == 625 &&
+           calls(pedNative, p2) == 1 && calls(coordNative, p3) == 1 &&
+           calls(clearNative, p2) == 0 && calls(clearNative, p3) == 0,
+           "Bound replacements during P1/P4 strafing and tracked aim, and keep stable passenger tasks.");
+    std::printf("Task stress, old policy vs current dispatches per actor: P1/P4 10000 -> 625, P2/P3 67 -> 1.\n");
+
+    taskCalls.clear();
+    p1Aim = {};
+    p1Aim.update(p1, {}, {0, 25, 0.5f}, {}, {}, 51, true, 1000, 2500);
+    p1Aim.update(p1, {5, 0, 0}, {5, 25, 0.5f}, {}, {}, 51, true, 4000, 2500);
+    expect(calls(footNative, p1) == 1, "Stationary free aim ignores matching origin motion and timer churn.");
+    p1Aim.update(p1, {}, {10, 20, 0.5f}, {}, target, 51, false, 4016, 2500);
+    p1Aim.update(p1, {}, {10, 20, 0.5f}, {}, nextTarget, 51, false, 4024, 2500);
+    p1Aim.update(p1, {}, {10, 20, 0.5f}, {}, nextTarget, 51, false, 4141, 2500);
+    expect(calls(footNative, p1) == 3 && same(p1Aim.target, nextTarget),
+           "A lock change within the interval is coalesced and applied when the interval ends.");
+    p1Aim.release(p1, false);
+    p1Aim.release(p1, true);
+    expect(calls(clearNative, p1) == 0, "P1 entering or seated drops ownership without a late clear.");
+    rejectedTask = footNative;
+    p1Aim.update(p1, {}, {0, 25, 0.5f}, {}, {}, 51, true, 5000, 2500);
+    p1Aim.release(p1, true);
+    expect(calls(clearNative, p1) == 0, "Failed foot task dispatch does not confer cleanup ownership.");
+    rejectedTask = 0;
+    p1Aim.update(p1, {}, {0, 25, 0.5f}, {1, 0, 0}, {}, 51, true, 5125, 2500);
+    p1Aim.release(p1, true);
+    p1Aim.release(p1, true);
+    expect(calls(clearNative, p1) == 1, "P1 still releases a real foot task exactly once.");
+
+    taskCalls.clear();
+    p3Aim = {};
+    p3Aim.update_seat(car, 1);
+    rejectedTask = pedNative;
+    p3Aim.update(p3, target, {10, 20, 0.5f}, 51, true, true, 1000);
+    p3Aim.release(p3, true, 1160);
+    expect(calls(clearNative, p3) == 0, "A failed passenger aim dispatch cannot trigger a global clear.");
+    rejectedTask = 0;
+    p3Aim.update(p3, target, {10, 20, 0.5f}, 51, true, true, 1200);
+    p3Aim.release(p3, true, 1300);
+    p3Aim.update(p3, target, {11, 20, 0.5f}, 51, true, true, 1340);
+    p3Aim.release(p3, true, 1499);
+    expect(calls(pedNative, p3) == 2 && calls(clearNative, p3) == 0,
+           "A brief passenger trigger gap neither replaces pose nor clears the ped.");
+    p3Aim.release(p3, true, 1500);
+    p3Aim.release(p3, true, 1700);
+    expect(calls(clearNative, p3) == 1, "A settled passenger release clears the issued pose once.");
+    p3Aim.update(p3, target, {10, 20, 0.5f}, 51, true, true, 1800);
+    p3Aim.update_seat(car, 2);
+    p3Aim.release(p3, true, 2000);
+    p3Aim.update(p3, target, {10, 20, 0.5f}, 51, true, true, 2010);
+    p3Aim.update_seat(car, -2);
+    p3Aim.release(p3, true, 2200);
+    p3Aim.update_seat(nextCar, 0);
+    p3Aim.update(p3, target, {10, 20, 0.5f}, 51, false, true, 2210);
+    p3Aim.update(p3, target, {13, 20, 0.5f}, 51, false, true, 2300);
+    p3Aim.update(p3, target, {13, 20, 0.5f}, 51, false, true, 2410);
+    expect(calls(pedNative, p3) == 4 && calls(coordNative, p3) == 2 && calls(clearNative, p3) == 1,
+           "Seat swaps and drive takeover retire old ownership. A new car accepts coordinate fallback and material movement.");
+
+    const Ref rearRider{95, 0};
+    occupants[2] = rearRider.lo;
+    expect(occupied_passenger_seat(car, rearRider, true, -2) == 1 &&
+           occupied_passenger_seat(car, rearRider, true, 1) == 1,
+           "Resolve a confirmed rear seat with or without a cached seat.");
+    rejectedTask = shvi_engine_hash("GET_PED_IN_VEHICLE_SEAT");
+    expect(!occupied_passenger_seat(car, rearRider, true, 1),
+           "A rejected seat read must remain inconclusive even if it returned an occupant.");
+    occupants[2] = 0;
+    rejectedTask = 0;
+    expect(occupied_passenger_seat(car, rearRider, true, 1) == -2,
+           "A completed scan can verify that the previous passenger is unseated.");
+
+    CloneSlot rider{};
+    rider.actor = p3;
+    rider.usesNpcAppearance = true;
+    expect(seat_clone(rider, car, 1, 3000), "A fresh direct seat assignment must dispatch.");
+    expect(!assigned_seat_retry_due(rider, 3199) && assigned_seat_retry_due(rider, 3200),
+           "Wait for the initial direct seat assignment to settle before trying again.");
+    rejectedTask = seatNative;
+    expect(!retry_assigned_seat(rider, 2) && rider.assignedSeat == 1 && !assigned_seat_retry_due(rider, 3500) &&
+           calls(seatNative, p3) == 2 && calls(clearNative, p3) == 1,
+           "A rejected corrective seat assignment consumes its single retry without clearing the ped.");
+    rejectedTask = 0;
+    taskCalls.clear();
+    captureTasks = false;
+}
+
 int main(int argc, char** argv) {
     shvi_api api{};
     api.size = sizeof(api);
@@ -2363,6 +2529,7 @@ int main(int argc, char** argv) {
     api.native_call = native_call;
     api.native_exists = native_exists;
     api.native_call_succeeded = [] {
+        if (rejectedTask && hash == rejectedTask) return 0;
         if (failTrigger && hash == shvi_engine_hash("_SHOOT_TRIGGER_AT_COORDS")) return 0;
         if (failAmmoRead && hash == shvi_engine_hash("GET_PED_AMMO_BY_TYPE")) return 0;
         if (failExclusiveDriver && hash == shvi_engine_hash("SET_VEHICLE_EXCLUSIVE_DRIVER")) return 0;
@@ -2410,6 +2577,7 @@ int main(int argc, char** argv) {
     test_friendly_fire_damage();
     test_friendly_fire_aim();
     test_team_aim_pose();
+    test_task_registry_pressure();
     test_friendly_fire_menu();
     test_phone_camera();
     test_controller_shortcuts();
@@ -2478,9 +2646,15 @@ int main(int argc, char** argv) {
            boarding.observe(101650, {}, false, true, false) == Outcome::FallbackSeat &&
            boarding.observe(101700, car, true, true, false) == Outcome::Seated && !boarding.pending(),
            "One fallback may confirm the requested passenger seat.");
-    expect(!refresh_driver_idle(true, 0, 1000, 1219) && refresh_driver_idle(true, 0, 1000, 1220) &&
-           !refresh_driver_idle(true, 9, 1000, 1400) && !refresh_driver_idle(false, 0, 1000, 1500),
-           "Refresh only protected idle drivers.");
+    for (const int action : {0, 6, 9, 24, 28, 34}) {
+        expect(!refresh_driver_task(action, action, 1000, 1549) &&
+               refresh_driver_task(action, action, 1000, 1550),
+               "Renew each held driving task at 550 ms.");
+    }
+    expect(refresh_driver_task(-1, 0, 0, 100) && refresh_driver_task(34, 0, 1000, 1001) &&
+           refresh_driver_task(0, 24, 1000, 1001) && refresh_driver_task(24, 28, 1000, 1001) &&
+           kDriveTaskDurationMs > kDriveTaskRefreshMs,
+           "Apply driving transitions immediately and renew before task expiration.");
     test_exclusive_driver_guard();
     const Ref seatProtagonist{77, 0};
     expect(choose_vehicle_seat(car, true, {}, seatProtagonist, clones, actor, 100) == -1,
