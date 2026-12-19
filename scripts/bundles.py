@@ -10,7 +10,8 @@ from stage import digest
 
 COMMON = """Play-Coop.cmd README.md CONTROLS.md BUILD.md CONTRIBUTING.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md
 scripts/launch-coop.ps1 runtime/shvi/coop.ini runtime/shvi/natives/1794606036.json
-docs/GTAVI-Coop-Image1.jpg docs/GTAVI-Coop-Image2.jpg docs/GTAVI-Coop-Image3.jpg""".split()
+docs/GTAVI-Coop-Image1.jpg docs/GTAVI-Coop-Image2.jpg docs/GTAVI-Coop-Image3.jpg
+docs/GTAVI-Coop-Image4.jpg docs/GTAVI-Coop-Image5.jpg docs/GTAVI-Coop-Image6.jpg""".split()
 COMMON += ['licenses/' + name for name in """
 D3D12MA-MIT.txt D3D12MA-NOTICES.txt Dear-ImGui-MIT.txt Dear-ImGui-stb-NOTICES.txt
 LARP-GPL-3.0.txt VODKA-GPL-3.0.txt libdeflate-1.27-MIT.txt Opus-1.5.2-BSD-3-Clause.txt

@@ -2,9 +2,23 @@
 
 All notable changes to 4PlayersCoop are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0]
+
+Stable release for VODKA v0.7.3. Includes the gameplay changes tested in v2.0.3-beta and v2.0.4.
+
+### Added
+
+- Drive-by shooting, weapon cycling and shared-vehicle rumble for P2–P4 drivers, plus assisted aiming for P1 passengers.
+- Controller shortcut for Dynamic Camera and six menu shortcut presets. P2–P4 keep previous weapons when receiving new ones.
+
+### Fixed
+
+- Improved coasting, braking, reboarding, on-foot turns and targeting. Drivers retain camera control while P1 aims or uses the 2D phone.
+- Reduced repeated aiming tasks and prevented stale cleanup after seat changes to lower crash risk.
+
 ## [2.0.4]
 
-Beta for VODKA v0.7.3. The stable release remains v2.0.2.
+Beta for VODKA v0.7.3. The stable release at the time was v2.0.2.
 
 ### Fixed
 
@@ -14,7 +28,7 @@ Beta for VODKA v0.7.3. The stable release remains v2.0.2.
 
 ## [2.0.3-beta]
 
-> **Pre-release testing build:** Community preview toward `v2.1.0`. `v2.0.2` remains the stable `Latest` release while this build is validated.
+> **Pre-release testing build:** Community preview toward `v2.1.0`. `v2.0.2` was the stable release during testing.
 
 ### Added
 

@@ -1,4 +1,4 @@
-# 4PlayersCoop v2.0.0 controls
+# 4PlayersCoop v2.1.0 controls
 
 [Back to the setup guide](README.md) · [Device assignments](#device-assignments) · [Vehicles](#vehicles) · [Testing](#testing) · [Fallback shortcuts](#fallback-shortcuts)
 
